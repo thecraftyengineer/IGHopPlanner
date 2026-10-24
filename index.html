@@ -1963,7 +1963,7 @@ function buildHopCard(h, isPast, cardYear, cardMonth) {
   // Day count badge for bounded hops
   const dayCount = getDayCount(h.name, cardYr, cardMo, h.day);
   const dayCountBadge = dayCount
-    ? `<span style="font-size:10px;color:#9d6bbf;font-weight:400;margin-left:5px;">· Day ${dayCount.current} of ${dayCount.total}</span>`
+    ? `<span style="font-size:10px;color:#9d6bbf;font-weight:400;margin-left:5px;">· Day ${dayCount.current}/${dayCount.total}</span>`
     : '';
   const safeOk = safe(ok);
   const safeNk = safe(nk);
@@ -2368,6 +2368,69 @@ function renderCalendar() {
       <input type="checkbox" id="ics-all-months" style="width:14px;height:14px;accent-color:#4B0082;">
       All future months
     </label>
+  </div>
+  <div style="margin-bottom:12px;border:1px solid #e8d5f5;border-radius:10px;overflow:hidden;">
+    <button onclick="this.nextElementSibling.style.display=this.nextElementSibling.style.display==='none'?'block':'none';this.querySelector('.cal-help-arrow').textContent=this.nextElementSibling.style.display==='none'?'▸':'▾';" style="width:100%;display:flex;align-items:center;justify-content:space-between;padding:10px 14px;background:#f9f0ff;border:none;cursor:pointer;font-size:12px;font-weight:600;color:#4B0082;-webkit-tap-highlight-color:transparent;">
+      <span>📱 How do I use this file?</span>
+      <span class="cal-help-arrow">▸</span>
+    </button>
+    <div style="display:none;padding:14px;">
+      <p style="font-size:12px;color:#555;margin:0 0 12px 0;">Which calendar app do you use?</p>
+      <div style="display:flex;gap:8px;margin-bottom:14px;">
+        <button onclick="document.getElementById('cal-help-apple').style.display='block';document.getElementById('cal-help-google').style.display='none';this.style.background='#4B0082';this.style.color='white';this.nextElementSibling.style.background='#f3e8ff';this.nextElementSibling.style.color='#4B0082';" style="flex:1;padding:8px;border-radius:8px;border:1px solid #4B0082;background:#f3e8ff;color:#4B0082;font-size:12px;font-weight:600;cursor:pointer;-webkit-tap-highlight-color:transparent;"> Apple Calendar (iPhone/iPad)</button>
+        <button onclick="document.getElementById('cal-help-google').style.display='block';document.getElementById('cal-help-apple').style.display='none';this.style.background='#4B0082';this.style.color='white';this.previousElementSibling.style.background='#f3e8ff';this.previousElementSibling.style.color='#4B0082';" style="flex:1;padding:8px;border-radius:8px;border:1px solid #4B0082;background:#f3e8ff;color:#4B0082;font-size:12px;font-weight:600;cursor:pointer;-webkit-tap-highlight-color:transparent;">📅 Google Calendar (Android)</button>
+      </div>
+
+      <div id="cal-help-apple" style="display:none;">
+        <div style="font-size:12px;color:#333;line-height:1.7;">
+          <p style="font-weight:700;color:#4B0082;margin:0 0 8px 0;">💡 Tip: Create a dedicated "IG Hops" calendar first so you can easily show or hide all your hop events at once.</p>
+          <p style="font-weight:600;margin:0 0 4px 0;">Set up your IG Hops calendar (one time):</p>
+          <ol style="margin:0 0 12px 0;padding-left:18px;">
+            <li>Open the <strong>Calendar</strong> app → tap <strong>Calendars</strong> at the bottom</li>
+            <li>Tap <strong>Add Calendar</strong> → name it <em>IG Hops</em> → pick a color → tap <strong>Done</strong></li>
+          </ol>
+          <p style="font-weight:600;margin:0 0 4px 0;">Import the file:</p>
+          <ol style="margin:0 0 12px 0;padding-left:18px;">
+            <li>Go to <strong>Settings</strong> → <strong>Apps</strong> → <strong>Calendar</strong> → <strong>Default Calendar</strong> → choose <em>IG Hops</em></li>
+            <li>Come back here and tap <strong>Add My Hops to Calendar</strong> to download the file</li>
+            <li>Open your <strong>Files</strong> app, find the downloaded <em>.ics</em> file, and tap it</li>
+            <li>Tap <strong>Add All</strong> when prompted — events will go into your IG Hops calendar</li>
+            <li>Go back to <strong>Settings → Calendar → Default Calendar</strong> and switch it back to your usual calendar</li>
+          </ol>
+          <p style="font-weight:600;margin:0 0 4px 0;">Show or hide hop events:</p>
+          <ol style="margin:0;padding-left:18px;">
+            <li>Open the <strong>Calendar</strong> app → tap <strong>Calendars</strong> at the bottom</li>
+            <li>Tap the checkmark next to <em>IG Hops</em> to hide or show all hop events</li>
+          </ol>
+        </div>
+      </div>
+
+      <div id="cal-help-google" style="display:none;">
+        <div style="font-size:12px;color:#333;line-height:1.7;">
+          <p style="font-weight:700;color:#4B0082;margin:0 0 8px 0;">💡 Tip: Create a dedicated "IG Hops" calendar first so you can easily show or hide all your hop events at once. Note: Google Calendar import requires a computer — you can't import a .ics file from the phone app.</p>
+          <p style="font-weight:600;margin:0 0 4px 0;">Set up your IG Hops calendar (one time, on computer):</p>
+          <ol style="margin:0 0 12px 0;padding-left:18px;">
+            <li>Go to <strong>calendar.google.com</strong> on a computer</li>
+            <li>In the left sidebar, click the <strong>+</strong> next to <em>Other calendars</em></li>
+            <li>Choose <strong>Create new calendar</strong> → name it <em>IG Hops</em> → click <strong>Create calendar</strong></li>
+          </ol>
+          <p style="font-weight:600;margin:0 0 4px 0;">Import the file (on computer):</p>
+          <ol style="margin:0 0 12px 0;padding-left:18px;">
+            <li>Come back here and tap/click <strong>Add My Hops to Calendar</strong> to download the file</li>
+            <li>Go to <strong>calendar.google.com</strong> → click the gear icon ⚙️ → <strong>Settings</strong></li>
+            <li>In the left menu click <strong>Import &amp; export</strong></li>
+            <li>Click <strong>Select file</strong> and choose the downloaded <em>.ics</em> file</li>
+            <li>Under <em>Add to calendar</em>, choose <strong>IG Hops</strong> from the dropdown</li>
+            <li>Click <strong>Import</strong> — your hop events will appear on all your devices automatically</li>
+          </ol>
+          <p style="font-weight:600;margin:0 0 4px 0;">Show or hide hop events:</p>
+          <ol style="margin:0;padding-left:18px;">
+            <li>In Google Calendar, find <em>IG Hops</em> in the left sidebar</li>
+            <li>Click the colored square next to <em>IG Hops</em> to hide or show all hop events</li>
+          </ol>
+        </div>
+      </div>
+    </div>
   </div>` : '';
   return `<div class="cal-hint">All hops for the month — <strong style="color:#4B0082;">yours in purple</strong>. Past days dimmed. Times in <strong>${tzLabel}</strong>. Updates automatically when hops are added.</div>
   ${exportBar}
