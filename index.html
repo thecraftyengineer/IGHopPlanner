@@ -1710,4 +1710,2765 @@ function toggleShowPast() {
   render();
 }
 
-function 
+function toggleInfoExpand(key) {
+  infoExpanded[key] = !infoExpanded[key];
+  render();
+}
+
+function toggleTaskTooltip(key) {
+  taskTooltipOpen[key] = !taskTooltipOpen[key];
+  render();
+}
+
+function toggleInfoOpen(ok) {
+  infoOpen[ok] = !infoOpen[ok];
+  render();
+}
+
+// ═══════════════════════════════════════════════════════════════
+// RENDER FUNCTIONS
+// ═══════════════════════════════════════════════════════════════
+function renderSummary() {
+  // ALL stats locked to real current month — browsing other months doesn't change stats
+  const today = new Date();
+  const realYear = today.getFullYear();
+  const realMonth = today.getMonth(); // 0-based
+  const realMonthName = MONTH_NAMES[realMonth];
+
+  const myHops = ALL_HOPS.filter(n => joined[n]).length;
+
+  // All three stats use real current month dates
+  const realMonthDates = getHopDates(realYear, realMonth + 1);
+  const myProjects = realMonthDates.filter(h => joined[h.name]).length;
+
+  const rollCallDone = realMonthDates.filter(h => {
+    if (!joined[h.name]) return false;
+    const tasks = getTasksForHop(h.name);
+    if (!tasks.includes(0)) return false;
+    const ok = okey(h.day, h.name, h.sub);
+    return getRollCall(ok) === 'yes';
+  }).length;
+  const rollCallTotal = realMonthDates.filter(h => {
+    if (!joined[h.name]) return false;
+    return getTasksForHop(h.name).includes(0);
+  }).length;
+
+  document.getElementById('summary-bar').innerHTML = `
+    <div style="width:100%;font-size:11px;font-weight:500;color:#7b2fbe;margin-bottom:5px;padding:0 2px;">
+      📅 Stats for ${realMonthName} ${realYear}
+    </div>
+    <div class="chip"><span>${myHops}/${ALL_HOPS.length}</span># of Hops Joined</div>
+    <div class="chip"><span>${myProjects}</span>Projects This Month</div>
+    <div class="chip"><span>${rollCallDone}/${rollCallTotal}</span>Roll Calls Committed To</div>`;
+}
+
+// Minimum number of hops to show in the "Coming up" banner (always completes the last day)
+const COMING_UP_MIN_HOPS = 5;
+
+function renderNextUp() {
+  // Always use real current date — not the browsed month
+  const _now = new Date();
+  const realYear = _now.getFullYear();
+  const realMonth = _now.getMonth();
+  const realDay = _now.getDate();
+  const todayMs = new Date(realYear, realMonth, realDay, 12, 0, 0).getTime();
+
+  // Fetch current month and next month to have enough lookahead
+  const currentMonthDates = getHopDates(realYear, realMonth + 1).filter(h => joined[h.name]);
+  const nMonth = realMonth === 11 ? 0 : realMonth + 1;
+  const nYear  = realMonth === 11 ? realYear + 1 : realYear;
+  const nextMonthDates = getHopDates(nYear, nMonth + 1).filter(h => joined[h.name]);
+
+  if (!currentMonthDates.length && !nextMonthDates.length) return '';
+
+  // Build unified entries by day: [{ year, month, day, hops }]
+  const byDay = {};
+  const byDayNext = {};
+  currentMonthDates.forEach(h => { if (!byDay[h.day]) byDay[h.day] = []; byDay[h.day].push(h); });
+  nextMonthDates.forEach(h => { if (!byDayNext[h.day]) byDayNext[h.day] = []; byDayNext[h.day].push(h); });
+
+  const allEntries = [];
+  Object.keys(byDay).map(Number).forEach(d => {
+    const dayDate = new Date(realYear, realMonth, d, 12, 0, 0);
+    if (dayDate.getTime() >= todayMs) {
+      allEntries.push({ year: realYear, month: realMonth, day: d, hops: byDay[d] });
+    }
+  });
+  Object.keys(byDayNext).map(Number).forEach(d => {
+    allEntries.push({ year: nYear, month: nMonth, day: d, hops: byDayNext[d] });
+  });
+
+  // Sort by actual date
+  allEntries.sort((a, b) => new Date(a.year, a.month, a.day) - new Date(b.year, b.month, b.day));
+
+  if (!allEntries.length) return '';
+
+  // Helper: convert an ET time object to a real Date in user's local time
+  // Returns null if the hop has no specific time (anytime hops)
+  function hopEndTime(h, eYear, eMonth, day) {
+    if (!h.et) return null; // "Anytime" — never expires
+    let hour = h.et.h;
+    if (h.et.p === 'P' && hour !== 12) hour += 12;
+    if (h.et.p === 'A' && hour === 12) hour = 0;
+    const mins = h.et.m || 0;
+    const etStr = `${eYear}-${String(eMonth+1).padStart(2,'0')}-${String(day).padStart(2,'0')}T${String(hour).padStart(2,'0')}:${String(mins).padStart(2,'0')}:00`;
+    const etDate = new Date(etStr);
+    const etOffset = new Date(new Date(etStr).toLocaleString('en-US', {timeZone:'America/New_York'}));
+    const utcMs = etDate.getTime() - (etOffset.getTime() - etDate.getTime());
+    return new Date(utcMs);
+  }
+
+  // Pre-filter today's already-passed hops so they don't inflate the count
+  allEntries.forEach(entry => {
+    const isToday = entry.year === realYear && entry.month === realMonth && entry.day === realDay;
+    if (isToday) {
+      entry.hops = entry.hops.filter(h => {
+        const endTime = hopEndTime(h, entry.year, entry.month, entry.day);
+        if (!endTime) return true; // "Anytime" hops — keep
+        return endTime > _now;
+      });
+    }
+  });
+  // Remove any entries that ended up with 0 hops after filtering
+  const filteredEntries = allEntries.filter(e => e.hops.length > 0);
+  if (!filteredEntries.length) return '';
+
+  // Select entries: at least COMING_UP_MIN_HOPS hops, but always complete the last day
+  let hopCount = 0;
+  let cutoffDay = null; // the date object of the day we need to complete
+  const entries = [];
+  for (const entry of filteredEntries) {
+    if (cutoffDay) {
+      // We've hit our minimum — only include entries from the same day as the cutoff
+      const entryDate = new Date(entry.year, entry.month, entry.day).getTime();
+      if (entryDate <= cutoffDay) {
+        entries.push(entry);
+      } else {
+        break;
+      }
+    } else {
+      entries.push(entry);
+      hopCount += entry.hops.length;
+      if (hopCount >= COMING_UP_MIN_HOPS) {
+        cutoffDay = new Date(entry.year, entry.month, entry.day).getTime();
+      }
+    }
+  }
+
+  const sections = entries.map(entry => {
+    const { year: eYear, month: eMonth, day, hops: dayHops } = entry;
+    const mn = MONTH_NAMES[eMonth];
+    const wd = DAY_NAMES[new Date(eYear, eMonth, day).getDay()];
+    const isToday = eYear === realYear && eMonth === realMonth && day === realDay;
+
+    // Filter out hops whose time has already passed today
+    const hops = dayHops.filter(h => {
+      if (!isToday) return true;
+      const endTime = hopEndTime(h, eYear, eMonth, day);
+      if (!endTime) return true;
+      return endTime > _now;
+    });
+
+    if (!hops.length) return '';
+
+    const hopItems = hops.map(h => {
+      const t = convertTime(h.et);
+      const label = h.name;
+      const taskIndices = getTasksForOccurrence(h.name, eYear, eMonth + 1, day);
+      let rcBadge = '';
+      if (taskIndices.includes(0)) {
+        const rcKey = `${eYear}-${eMonth}-${h.day}|${h.name}${h.sub ? '::' + h.sub : ''}`;
+        const rcVal = tasksDone[rcKey + '###0'];
+        const rcState = (rcVal === 'yes' || rcVal === true) ? 'yes' : rcVal === 'no' ? 'no' : null;
+        if (rcState === 'yes') {
+          rcBadge = `<span style="font-size:10px;color:#059669;font-weight:600;margin-left:5px;">· committed</span>`;
+        } else if (rcState === 'no') {
+          rcBadge = `<span style="font-size:10px;color:#DC2626;font-weight:500;margin-left:5px;">· declined</span>`;
+        } else {
+          rcBadge = `<span style="font-size:10px;color:#9d6bbf;font-weight:400;margin-left:5px;">· response not given</span>`;
+        }
+      }
+      const dc = getDayCount(h.name, eYear, eMonth + 1, day);
+      const dcBadge = dc ? `<span style="font-size:10px;color:#00838F;margin-left:4px;">· #${dc.current}/${dc.total}</span>` : '';
+      return `<div style="font-size:12px;color:#004D40;line-height:1.55;"><strong>${label}</strong> <span style="color:#00838F;font-size:11px;">${t}</span>${dcBadge}${rcBadge}</div>`;
+    }).join('');
+
+    return `<div style="margin-bottom:6px;">
+      <div style="font-size:10px;font-weight:500;color:#00838F;text-transform:uppercase;letter-spacing:0.07em;margin-bottom:3px;">${wd} ${mn} ${day}</div>
+      ${hopItems}
+    </div>`;
+  }).filter(s => s !== '').join('');
+
+  if (!sections) return ''; // everything has passed
+
+  const visibleDayCount = entries.filter(entry => {
+    if (!(entry.year === realYear && entry.month === realMonth && entry.day === realDay)) return true;
+    return entry.hops.some(h => {
+      const endTime = hopEndTime(h, entry.year, entry.month, entry.day);
+      return !endTime || endTime > _now;
+    });
+  }).length;
+
+  const title = visibleDayCount <= 1 ? `Coming up next` : `Coming up`;
+
+  return `<div style="background:rgba(224,247,250,0.97);border:1.5px solid #00ACC1;border-radius:12px;padding:9px 13px;margin-bottom:0.75rem;display:flex;align-items:flex-start;gap:9px;">
+    <div style="font-size:20px;line-height:1;flex-shrink:0;">&#127912;</div>
+    <div style="flex:1;">
+      <div style="font-size:10px;font-weight:500;color:#006064;text-transform:uppercase;letter-spacing:0.07em;margin-bottom:6px;">${title}</div>
+      ${sections}
+    </div>
+  </div>`;
+}
+
+// Returns { current, total } for bounded hops (those with an endDate), null otherwise
+function getDayCount(hopName, year, month, day) {
+  const sched = HOP_SCHEDULE[hopName];
+  if (!sched || !sched.startDate || !sched.endDate) return null;
+  const rule = sched.rule;
+  if (!rule) return null;
+
+  // Iterate months from startDate (or endDate month) through endDate month
+  const startDate = sched.startDate;
+  const endDate   = sched.endDate;
+  const allDates  = [];
+  let cur = new Date(startDate ? startDate.getFullYear() : endDate.getFullYear(),
+                     startDate ? startDate.getMonth()    : endDate.getMonth(), 1);
+  const endCur = new Date(endDate.getFullYear(), endDate.getMonth(), 1);
+
+  while (cur <= endCur) {
+    const yr = cur.getFullYear(), mo = cur.getMonth() + 1;
+    let dates = computeDatesForRule(rule, yr, mo);
+    if (startDate) dates = dates.filter(d => new Date(yr, mo-1, d, 12, 0, 0) >= startDate);
+    dates = dates.filter(d => new Date(yr, mo-1, d, 12, 0, 0) <= endDate);
+    dates.forEach(d => allDates.push({ year: yr, month: mo, day: d }));
+    cur.setMonth(cur.getMonth() + 1);
+  }
+
+  const total = allDates.length;
+  if (total === 0) return null;
+  const idx = allDates.findIndex(d => d.year === year && d.month === month && d.day === day);
+  if (idx === -1) return null;
+  return { current: idx + 1, total };
+}
+
+function buildHopCard(h, isPast, cardYear, cardMonth) {
+  const ok = okey(h.day, h.name, h.sub, cardYear, cardMonth);
+  const nk = nkey(h.day, h.name, h.sub, cardYear, cardMonth);
+  const isOpen = !!expanded[ok];
+  const isInfoOpen = !!infoOpen[ok];
+  // Use per-occurrence task overrides if available, fall back to HOP_MASTER default
+  const cardYr = cardYear !== undefined ? cardYear : vYear;
+  const cardMo = (cardMonth !== undefined ? cardMonth : vMonth) + 1; // convert to 1-indexed
+  const taskIndices = getTasksForOccurrence(h.name, cardYr, cardMo, h.day);
+
+  // Day count badge for bounded hops
+  const dayCount = getDayCount(h.name, cardYr, cardMo, h.day);
+  const dayCountBadge = dayCount
+    ? `<span style="font-size:10px;color:#9d6bbf;font-weight:400;margin-left:5px;">· Day ${dayCount.current}/${dayCount.total}</span>`
+    : '';
+  const safeOk = safe(ok);
+  const safeNk = safe(nk);
+  const timeStr = convertTime(h.et);
+  const info = HOP_INFO[h.name];
+  const rcState = taskIndices.includes(0) ? getRollCall(ok) : null;
+  const rcIdx = taskIndices.includes(0) ? regOk(ok) : null;
+
+  // Roll call badge — same format as Coming Up card
+  let rcBadge = '';
+  if (taskIndices.includes(0)) {
+    if (rcState === 'yes') {
+      rcBadge = `<span style="font-size:10px;color:#059669;font-weight:600;margin-left:5px;">· committed</span>`;
+    } else if (rcState === 'no') {
+      rcBadge = `<span style="font-size:10px;color:#DC2626;font-weight:500;margin-left:5px;">· declined</span>`;
+    } else {
+      rcBadge = `<span style="font-size:10px;color:#9d6bbf;font-weight:400;margin-left:5px;">· response not given</span>`;
+    }
+  }
+
+  // Progress: roll call counts only if 'yes'; other tasks count if truthy
+  const doneCount = taskIndices.filter(i => {
+    if (i === 0) return rcState === 'yes';
+    return !!tasksDone[tkey(ok, i)];
+  }).length;
+
+  // Colored dots for completed tasks (shown on collapsed card)
+  const doneDots = taskIndices
+    .filter(i => i === 0 ? rcState === 'yes' : !!tasksDone[tkey(ok, i)])
+    .map(i => `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${TASK_COLORS[i].chk};" title="${TASK_SHORT_LABELS[i]}"></span>`)
+    .join('');
+
+  const infoPanel = isInfoOpen && info ? `<div class="hop-info-panel">
+    ${renderHopGraphic(h.name, true)}
+    <div class="hop-info-desc">${info.desc}</div>
+    ${buildDMLinks(info.dm, true)}
+  </div>` : '';
+
+  const taskPanel = isOpen ? `<div class="hop-tasks">
+    ${taskIndices.map(i => {
+      if (i === 0) {
+        // Roll call — Yes / No buttons
+        const isYes = rcState === 'yes';
+        const isNo  = rcState === 'no';
+        return `<div class="task-row ${isYes ? 'c2' : isNo ? 'c0' : ''}">
+          <span class="task-lbl" style="flex:none;margin-right:10px;">${ALL_TASKS[0].label}</span>
+          <div style="display:flex;gap:5px;flex-shrink:0;">
+            <button onclick="event.stopPropagation();cycleRollCall('${rcIdx}','${rcState}','yes')"
+              style="padding:3px 10px;border-radius:6px;border:2px solid ${isYes ? '#059669' : '#d0b8e8'};background:${isYes ? '#059669' : 'white'};color:${isYes ? 'white' : '#9d6bbf'};font-size:11px;font-weight:700;cursor:pointer;-webkit-tap-highlight-color:transparent;">✓ Yes</button>
+            <button onclick="event.stopPropagation();cycleRollCall('${rcIdx}','${rcState}','no')"
+              style="padding:3px 10px;border-radius:6px;border:2px solid ${isNo ? '#DC2626' : '#d0b8e8'};background:${isNo ? '#DC2626' : 'white'};color:${isNo ? 'white' : '#9d6bbf'};font-size:11px;font-weight:700;cursor:pointer;-webkit-tap-highlight-color:transparent;">✗ No</button>
+          </div>
+        </div>`;
+      }
+      const done = !!tasksDone[tkey(ok, i)];
+      return `<div class="task-row ${done ? 'c'+i : ''}">
+        <button class="task-chk ${done ? 'd'+i : ''}" onclick="event.stopPropagation();toggleTask('${safeOk}',${i})">${done ? '✓' : ''}</button>
+        <span class="task-lbl">${ALL_TASKS[i].label}</span>
+      </div>`;
+    }).join('')}
+    <div class="notes-wrap">
+      <div class="notes-lbl">Notes (add any themes or details here)</div>
+      <textarea class="notes-ta" placeholder="Add notes for ${MONTH_NAMES[cardMonth !== undefined ? cardMonth : vMonth]}…" onclick="event.stopPropagation()" oninput="saveNote('${safeNk}',this.value)">${notes[nk] || ''}</textarea>
+    </div>
+  </div>` : '';
+
+  // Show clipboard icon when tasks differ from full default [0-7]
+  const hasModifiedTasks = TASK_OVERRIDE_CACHE.length > 0 &&
+    !(taskIndices.length === 8 && taskIndices.every((t, i) => t === i));
+  const taskModIcon = hasModifiedTasks
+    ? `<button class="task-mod-icon" onclick="event.stopPropagation();toggleTaskTooltip('${safeOk}')" title="Task list modified for this date">📋</button>`
+    : '';
+  const taskModTooltip = hasModifiedTasks && taskTooltipOpen[ok]
+    ? `<div class="task-mod-tooltip">Task list modified for this date</div>`
+    : '';
+
+  return `<div class="hop-card ${isPast ? 'past-card' : ''}">
+    <div class="hop-card-top" onclick="toggleExpand('${safeOk}')">
+      <div style="flex:1;min-width:0;">
+        <div class="hop-card-name">${h.name}${taskModIcon}${rcBadge}${dayCountBadge}</div>
+        ${taskModTooltip}
+        ${h.sub ? `<div class="hop-card-sub">${h.sub}</div>` : h.theme ? `<div class="hop-card-sub">${h.theme}</div>` : ''}
+      </div>
+      <div class="hop-card-meta">
+        ${doneCount > 0 ? `<span style="display:inline-flex;gap:3px;align-items:center;">${doneDots}</span><span class="hop-prog">${doneCount}/${taskIndices.length}</span>` : ''}
+        <span class="hop-time">${timeStr}</span>
+        <button class="hop-info-pill ${isInfoOpen ? 'active' : ''}" onclick="event.stopPropagation();toggleInfoOpen('${safeOk}')">${isInfoOpen ? 'Hide info' : 'Info'}</button>
+        <span class="expand-arrow ${isOpen ? 'open' : ''}">&#9655;</span>
+      </div>
+    </div>
+    ${infoPanel}
+    ${taskPanel}
+  </div>`;
+}
+
+function toggleHopSort() {
+  hopSortAlpha = !hopSortAlpha;
+  render();
+}
+
+function renderHome() {
+  // Build TZ options HTML with current userTZ selected
+  const tzOptions = [
+    ["America/New_York","Eastern Time (EST/EDT)"],
+    ["America/Halifax","Atlantic Time (AST/ADT)"],
+    ["America/Chicago","Central Time (CST/CDT)"],
+    ["America/Denver","Mountain Time (MST/MDT)"],
+    ["America/Phoenix","Arizona (MST, no DST)"],
+    ["America/Regina","Saskatchewan (CST, no DST)"],
+    ["America/Edmonton_NoDST","Alberta (MDT, no DST)"],
+    ["America/Los_Angeles","Pacific Time (PST/PDT)"],
+    ["America/Dawson_Creek","British Columbia (PT, no DST)"],
+    ["America/Whitehorse","Yukon (PT, no DST)"],
+    ["America/Anchorage","Alaska (AKST/AKDT)"],
+    ["Pacific/Honolulu","Hawaii (HST)"],
+    ["Europe/London","United Kingdom (GMT/BST)"],
+    ["Europe/Paris","Central Europe (CET/CEST)"],
+    ["Europe/Helsinki","Eastern Europe (EET/EEST)"],
+    ["Europe/Moscow","Moscow (MSK)"],
+    ["Asia/Kolkata","India (IST)"],
+    ["Asia/Shanghai","China / Singapore (CST)"],
+    ["Asia/Tokyo","Japan / Korea (JST)"],
+    ["Australia/Sydney","Eastern Australia (AEST/AEDT)"],
+    ["Pacific/Auckland","New Zealand (NZST/NZDT)"]
+  ].map(([val,label]) =>
+    `<option value="${val}"${userTZ === val ? ' selected' : ''}>${label}</option>`
+  ).join('');
+
+  const instrOpen = homeInstrOpen !== false; // default expanded
+  const instrArrow = instrOpen ? '▲' : '▼';
+
+  return `
+  <div class="section-card" style="margin-bottom:12px;">
+    <div style="padding:14px 16px 16px;">
+    <div style="text-align:center;padding:4px 0 10px;">
+      <div style="font-size:20px;font-weight:800;color:#4B0082;letter-spacing:-0.5px;line-height:1.2;">CraftyEngineer's<br><span style="color:#9d6bbf;">Card Making IG Hop Planner</span></div>
+      <div style="font-size:11px;color:#9d6bbf;margin-top:4px;">
+        <a target="_blank" href="https://instagram.com/craftyengineer" style="color:#4B0082;font-weight:600;">@craftyengineer</a>
+        &nbsp;·&nbsp;
+        <a target="_blank" href="https://instagram.com/cardmakingighophq" style="color:#9d6bbf;">@cardmakingIGHOPHQ</a>
+      </div>
+    </div>
+    <hr style="border:none;border-top:1px solid #e9d5ff;margin:0 0 14px;">
+
+    <div style="font-size:12px;color:#444;line-height:1.7;margin-bottom:14px;padding:10px 12px;background:#faf5ff;border-radius:10px;border:1px solid #e9d5ff;">
+      <p style="margin-bottom:8px;">Welcome to my Card Making Instagram Hop Planner! 🎨 I created this app to help you keep track of the hops you've joined and the tasks for each one. New to hops? Tap <strong style="color:#4B0082;">Hop Info</strong> to learn about all our wonderful crafty events.</p>
+      <p style="margin-bottom:8px;">⚠️ Just a reminder — checking boxes and tapping buttons only tracks things here in the app. You still need to participate on Instagram in each hop's group chat!</p>
+      <p style="margin-bottom:8px;">If you need help, DM me <a target="_blank" href="https://instagram.com/craftyengineer" style="color:#4B0082;font-weight:600;">@craftyengineer</a>.</p>
+      <p style="color:#7b2fbe;font-weight:500;">And if you find this useful, I'd love it if you <a href="https://buymeacoffee.com/craftyengineer" target="_blank" style="color:#7b2fbe;font-weight:700;text-decoration:underline;">bought me a coffee</a> ☕ — but absolutely no obligation!</p>
+    </div>
+
+    <div style="margin-bottom:14px;">
+      <div style="font-size:13px;font-weight:700;color:#4B0082;margin-bottom:6px;">🕐 Your Time Zone</div>
+      <div style="font-size:12px;color:#666;margin-bottom:8px;">All hop times are listed in Eastern Time (ET). Set your zone once and everything converts automatically.</div>
+      <select id="tz-select-home" onchange="applyHomeTZ()" style="width:100%;padding:8px 10px;border-radius:10px;border:1.5px solid #c9a7e8;font-size:13px;background:#faf5ff;color:#4B0082;font-weight:500;">
+        ${tzOptions}
+      </select>
+      <div style="font-size:11px;color:#9d6bbf;margin-top:5px;text-align:right;">Changes apply instantly ✓</div>
+    </div>
+
+    <div style="margin-bottom:6px;">
+      <div onclick="toggleHomeInstr()" style="display:flex;justify-content:space-between;align-items:center;cursor:pointer;padding:6px 0;border-top:1px solid #f3e8ff;">
+        <span style="font-size:13px;font-weight:700;color:#4B0082;">📖 How to use this app</span>
+        <span style="font-size:13px;color:#9d6bbf;">${instrArrow}</span>
+      </div>
+      ${instrOpen ? `
+      <div style="font-size:12px;color:#444;line-height:1.65;padding:4px 0 2px;">
+        <div style="margin-bottom:8px;"><span style="background:#f3e8ff;color:#4B0082;font-weight:700;border-radius:50%;width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;font-size:11px;margin-right:6px;">1</span><strong>All Hops</strong> — Tap the circle next to any hop you've joined for the month. Times convert to your timezone automatically.</div>
+        <div style="margin-bottom:8px;"><span style="background:#f3e8ff;color:#4B0082;font-weight:700;border-radius:50%;width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;font-size:11px;margin-right:6px;">2</span><strong>My Schedule</strong> — See only your joined hops, sorted by date, with a task checklist for each occurrence.</div>
+        <div style="margin-bottom:8px;"><span style="background:#f3e8ff;color:#4B0082;font-weight:700;border-radius:50%;width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;font-size:11px;margin-right:6px;">3</span><strong>Calendar</strong> — Month view with all hops. Yours are highlighted in purple.</div>
+        <div style="margin-bottom:8px;"><span style="background:#f3e8ff;color:#4B0082;font-weight:700;border-radius:50%;width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;font-size:11px;margin-right:6px;">4</span><strong>Hop Info</strong> — Descriptions, DM contacts, and graphics for every hop.</div>
+        <div><span style="background:#f3e8ff;color:#4B0082;font-weight:700;border-radius:50%;width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;font-size:11px;margin-right:6px;">5</span><strong>Print</strong> — Printable version of your schedule or the full hop list.</div>
+        <div style="margin-top:10px;padding:8px 10px;background:#faf5ff;border-radius:8px;border-left:3px solid #c9a7e8;font-size:11px;color:#666;">
+          💾 Your selections are saved automatically in this browser. Connect Google Drive (from the All Hops tab) to sync across devices.
+        </div>
+      </div>` : ''}
+    </div>
+  </div>
+  </div>`;
+}
+
+function applyHomeTZ() {
+  const sel = document.getElementById('tz-select-home');
+  if (!sel) return;
+  userTZ = sel.value;
+  // Also sync the tz-screen select if it exists
+  const sel2 = document.getElementById('tz-select');
+  if (sel2) sel2.value = userTZ;
+  saveState();
+  render(); // re-render so time displays update
+}
+
+function toggleHomeInstr() {
+  homeInstrOpen = !homeInstrOpen;
+  render();
+}
+
+function renderHops() {
+  const tzLabel = getTZLabel();
+  const mn = MONTH_NAMES[vMonth];
+
+  // Collapsible instructions (collapsed by default on All Hops tab)
+  const instrOpen = !!hopsInstrOpen;
+  const instrArrow = instrOpen ? '▲' : '▼';
+  let html = `<div class="section-card" style="margin-bottom:10px;padding:10px 12px;">
+    <div onclick="toggleHopsInstr()" style="display:flex;justify-content:space-between;align-items:center;cursor:pointer;">
+      <span style="font-size:13px;font-weight:700;color:#4B0082;">📖 Instructions</span>
+      <span style="font-size:13px;color:#9d6bbf;">${instrArrow}</span>
+    </div>
+    ${instrOpen ? `<div style="margin-top:8px;">
+      <div class="hint-step"><div class="hint-num">1</div><div class="hint-text">Select the hops you have joined for <strong>${mn}</strong> by tapping the circle next to each one.</div></div>
+      <div class="hint-step"><div class="hint-num">2</div><div class="hint-text">Your selected hops appear in the <strong>My Schedule</strong> tab sorted by date, with a task checklist for each occurrence.</div></div>
+      <div class="hint-step"><div class="hint-num">3</div><div class="hint-text">The <strong>Calendar</strong> and <strong>Hop Info</strong> tabs show all hops — yours highlighted in purple.</div></div>
+      <div style="font-size:11px;color:#9d6bbf;margin-top:8px;">Times shown in <strong>${tzLabel}</strong>. <span class="tz-badge" onclick="changeTZ()">&#9998; Change time zone</span></div>
+    </div>` : `<div style="font-size:11px;color:#9d6bbf;margin-top:4px;">Times in <strong>${tzLabel}</strong>. <span class="tz-badge" onclick="changeTZ()">&#9998; Change</span></div>`}
+  </div>`;
+
+  // Collapsible hop list (collapsed by default)
+  const listOpen = !!hopsListOpen;
+  const listArrow = listOpen ? '▲' : '▼';
+  const joinedCount = ALL_HOPS.filter(n => joined[n]).length;
+
+  html += `<div class="section-card">
+    <div style="padding:10px 12px 0;">
+    <div onclick="toggleHopsList()" style="display:flex;justify-content:space-between;align-items:center;cursor:pointer;margin-bottom:${listOpen ? '10px' : '10px'};">
+      <span style="font-size:13px;font-weight:700;color:#4B0082;">Current Hops for ${mn} <span style="font-weight:400;color:#9d6bbf;font-size:12px;">(${joinedCount} joined)</span></span>
+      <span style="font-size:13px;color:#9d6bbf;">${listArrow}</span>
+    </div>
+    </div>`;
+
+  if (listOpen) {
+    const sortedHops = hopSortAlpha
+      ? [...ALL_HOPS]
+      : [...ALL_HOPS].sort((a, b) => {
+          const aNext = HOP_DATES.find(h => h.name === a);
+          const bNext = HOP_DATES.find(h => h.name === b);
+          if (!aNext && !bNext) return 0;
+          if (!aNext) return 1;
+          if (!bNext) return -1;
+          return aNext.day - bNext.day;
+        });
+
+    const sortBtnBg = hopSortAlpha ? '#f3e8ff' : '#4B0082';
+    const sortBtnColor = hopSortAlpha ? '#4B0082' : '#fff';
+    const sortBtnLabel = hopSortAlpha ? '⇅ Sort by date' : '⇅ Sort A–Z';
+    html += '<div style="display:flex;justify-content:flex-end;margin-bottom:8px;">'
+         + '<button onclick="toggleHopSort()" style="font-size:11px;padding:5px 12px;border-radius:14px;border:1.5px solid #c9a7e8;background:' + sortBtnBg + ';color:' + sortBtnColor + ';cursor:pointer;font-weight:500;">'
+         + sortBtnLabel
+         + '</button></div>';
+
+    html += sortedHops.map(name => {
+      const on = !!joined[name];
+      const occ = HOP_DATES.filter(h => h.name === name).length;
+      const taskCount = getTasksForHop(name).length;
+      const safeName = safe(name);
+      const infoKey = 'join_' + name;
+      const safeInfoKey = safe(infoKey);
+      return `<div class="join-item">
+        <div class="join-circle ${on ? 'on' : ''}" onclick="toggleJoin('${safeName}')">✓</div>
+        <div class="join-name-wrap" onclick="toggleJoin('${safeName}')">
+          <div class="join-name ${on ? 'on' : ''}">${name}</div>
+          <div class="join-occ">${occ} occurrence${occ !== 1 ? 's' : ''} &nbsp;·&nbsp; ${taskCount} tasks</div>
+        </div>
+        <button class="join-info-btn" onclick="event.stopPropagation();toggleInfoExpand('${safeInfoKey}')">${infoExpanded[infoKey] ? 'Hide' : 'Info'}</button>
+      </div>
+      ${infoExpanded[infoKey] && HOP_INFO[name] ? `<div class="join-info-inline">
+        ${renderHopGraphic(name, true)}
+        <div class="join-info-inline-desc">${HOP_INFO[name].desc}</div>
+        ${buildDMLinks(HOP_INFO[name].dm, true)}
+      </div>` : ''}`;
+    }).join('');
+  }
+
+  return html + '</div>';
+}
+
+function toggleHopsInstr() { hopsInstrOpen = !hopsInstrOpen; render(); }
+function toggleHopsList()  { hopsListOpen  = !hopsListOpen;  render(); }
+
+function renderSchedule() {
+  const mn = MONTH_NAMES[vMonth];
+  let myDates = HOP_DATES.filter(h => joined[h.name]);
+  if (!myDates.length) return `<div class="hint-box"><div class="hint-step"><div class="hint-num">!</div><div class="hint-text">You haven't selected any hops for <strong>${mn}</strong> yet. Go to <strong>All Hops</strong> and tap the circle next to each hop you've joined.</div></div></div>`;
+
+  // Search filter
+  const searchBox = myDates.length > 10 ? `<div style="padding:8px 4px 4px;">
+    <input type="text" placeholder="Search hops…" value="${schedSearch.replace(/"/g,'&quot;')}"
+      oninput="schedSearchUpdate(this)"
+      style="width:100%;padding:7px 10px;border:1.5px solid #d0b8e8;border-radius:8px;font-size:13px;outline:none;background:white;">
+  </div>` : '';
+
+  if (schedSearch) {
+    const q = schedSearch.toLowerCase();
+    myDates = myDates.filter(h => h.name.toLowerCase().includes(q));
+  }
+
+  const byDay = {};
+  myDates.forEach(h => { if (!byDay[h.day]) byDay[h.day] = []; byDay[h.day].push(h); });
+  const days = Object.keys(byDay).map(Number).sort((a,b) => a-b);
+  const pastDays = days.filter(d => isDatePast(d));
+  const futureDays = days.filter(d => !isDatePast(d));
+  const pastHopCount = pastDays.reduce((s,d) => s + byDay[d].length, 0);
+
+  let html = searchBox + (schedSearch ? '' : renderNextUp());
+
+  // Color legend for task dots
+  html += `<div style="display:flex;flex-wrap:wrap;gap:4px 10px;padding:6px 10px;font-size:9px;color:#666;">
+    ${ALL_TASKS.map((t, i) => `<span style="display:inline-flex;align-items:center;gap:3px;"><span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:${TASK_COLORS[i].chk};"></span>${TASK_SHORT_LABELS[i]}</span>`).join('')}
+  </div>`;
+
+  if (schedSearch && !myDates.length) {
+    return html + `<div style="padding:1rem;text-align:center;color:#888;font-size:13px;">No hops matching "${schedSearch.replace(/</g,'&lt;')}"</div>`;
+  }
+
+  if (pastDays.length) {
+    html += `<div class="past-toggle" onclick="toggleShowPast()">
+      <span class="past-icon ${showPast ? 'open' : ''}">&#9655;</span>
+      <span class="past-label">${showPast ? 'Hide' : 'Show'} past dates</span>
+      <span class="past-count">${pastDays.length} days &nbsp;·&nbsp; ${pastHopCount} hops</span>
+    </div>`;
+    if (showPast) {
+      html += pastDays.map(day => {
+        const wd = new Date(vYear,vMonth,day).getDay();
+        return `<div class="day-group"><div class="day-header past-hdr">${DAY_NAMES[wd]}, ${mn} ${day}</div>${byDay[day].map(h => buildHopCard(h,true)).join('')}</div>`;
+      }).join('');
+    }
+  }
+
+  if (!futureDays.length) {
+    html += `<div class="empty-state" style="padding:1rem;">No upcoming hops this month.</div>`;
+  } else {
+    html += futureDays.map(day => {
+      const wd = new Date(vYear,vMonth,day).getDay();
+      const today = isToday(day);
+      return `<div class="day-group">
+        <div class="day-header ${today ? 'today-hdr' : ''}">${today ? '★ TODAY — ' : ''}${DAY_NAMES[wd]}, ${mn} ${day}</div>
+        ${byDay[day].map(h => buildHopCard(h,false)).join('')}
+      </div>`;
+    }).join('');
+  }
+
+  // Buffer: show joined hops from the first 7 days of next month
+  const nextMonth = vMonth === 11 ? 0 : vMonth + 1;
+  const nextYear  = vMonth === 11 ? vYear + 1 : vYear;
+  const nextMn    = MONTH_NAMES[nextMonth];
+  const bufferDates = getHopDates(nextYear, nextMonth + 1)
+    .filter(h => joined[h.name] && h.day <= 7)
+    .filter(h => !schedSearch || h.name.toLowerCase().includes(schedSearch.toLowerCase()));
+  if (bufferDates.length) {
+    const bufByDay = {};
+    bufferDates.forEach(h => { if (!bufByDay[h.day]) bufByDay[h.day] = []; bufByDay[h.day].push(h); });
+    const bufDays = Object.keys(bufByDay).map(Number).sort((a,b) => a-b);
+    html += `<div class="day-group" style="margin-top:18px;">
+      <div class="day-header" style="background:linear-gradient(90deg,#e8d5f5,#f3e8ff);color:#7b2fbe;font-size:11px;letter-spacing:0.03em;">
+        ── Coming up in ${nextMn} ──
+      </div>
+    </div>`;
+    html += bufDays.map(day => {
+      const wd = new Date(nextYear, nextMonth, day).getDay();
+      return `<div class="day-group">
+        <div class="day-header" style="opacity:0.75;">${DAY_NAMES[wd]}, ${nextMn} ${day}</div>
+        ${bufByDay[day].map(h => buildHopCard(h, false, nextYear, nextMonth)).join('')}
+      </div>`;
+    }).join('');
+  }
+
+  return html;
+}
+
+function renderCalendar() {
+  const firstDay = new Date(vYear,vMonth,1).getDay();
+  const daysInMonth = new Date(vYear,vMonth+1,0).getDate();
+  const byDay = {};
+  HOP_DATES.forEach(h => { if (!byDay[h.day]) byDay[h.day] = []; byDay[h.day].push(h); });
+  const today = new Date();
+  const isCurrent = today.getFullYear() === vYear && today.getMonth() === vMonth;
+  let cells = '';
+  for (let i = 0; i < firstDay; i++) cells += `<div class="vcal-cell"></div>`;
+  for (let d = 1; d <= daysInMonth; d++) {
+    const isPast = isDatePast(d);
+    const todayDay = isCurrent && today.getDate() === d;
+    const hops = byDay[d] || [];
+    const numEl = todayDay
+      ? `<div class="vcal-num today">${d}</div>`
+      : `<div class="vcal-num">${d}</div>`;
+    const hopEls = hops.map(h => {
+      const isJoined = !!joined[h.name];
+      const timeStr = convertTime(h.et);
+      const dc = getDayCount(h.name, vYear, vMonth + 1, d);
+      const dcStr = dc ? ` · Day ${dc.current}/${dc.total}` : '';
+      const label = h.sub ? `${h.name} — ${h.sub}${dcStr} (${timeStr})` : h.theme ? `${h.name} — ${h.theme}${dcStr} (${timeStr})` : h.name + dcStr + ' (' + timeStr + ')';
+      return `<div class="vcal-hop ${isJoined ? 'joined' : ''}">${label}</div>`;
+    }).join('');
+    cells += `<div class="vcal-cell ${isPast && !todayDay ? 'past-cell' : ''}">${numEl}${hopEls}</div>`;
+  }
+  const tzLabel = getTZLabel();
+  const myCount = ALL_HOPS.filter(n => joined[n]).length;
+  const exportBar = myCount > 0 ? `
+  <div style="display:flex;align-items:center;gap:6px;margin-bottom:8px;flex-wrap:wrap;">
+    <button onclick="exportCalendar()" style="flex:1;display:flex;align-items:center;justify-content:center;gap:6px;padding:9px 14px;border-radius:10px;background:#4B0082;color:white;border:none;font-size:12px;font-weight:600;cursor:pointer;-webkit-tap-highlight-color:transparent;">📅 Add My Hops to Calendar</button>
+    <label style="display:flex;align-items:center;gap:5px;font-size:11px;color:#666;cursor:pointer;white-space:nowrap;-webkit-tap-highlight-color:transparent;">
+      <input type="checkbox" id="ics-all-months" style="width:14px;height:14px;accent-color:#4B0082;">
+      All future months
+    </label>
+  </div>
+  <div style="margin-bottom:12px;border:1px solid #e8d5f5;border-radius:10px;overflow:hidden;">
+    <button onclick="this.nextElementSibling.style.display=this.nextElementSibling.style.display==='none'?'block':'none';this.querySelector('.cal-help-arrow').textContent=this.nextElementSibling.style.display==='none'?'▸':'▾';" style="width:100%;display:flex;align-items:center;justify-content:space-between;padding:10px 14px;background:#f9f0ff;border:none;cursor:pointer;font-size:12px;font-weight:600;color:#4B0082;-webkit-tap-highlight-color:transparent;">
+      <span>📱 How do I use this file?</span>
+      <span class="cal-help-arrow">▸</span>
+    </button>
+    <div style="display:none;padding:14px;">
+      <p style="font-size:12px;color:#555;margin:0 0 12px 0;">Which calendar app do you use?</p>
+      <div style="display:flex;gap:8px;margin-bottom:14px;">
+        <button onclick="document.getElementById('cal-help-apple').style.display='block';document.getElementById('cal-help-google').style.display='none';this.style.background='#4B0082';this.style.color='white';this.nextElementSibling.style.background='#f3e8ff';this.nextElementSibling.style.color='#4B0082';" style="flex:1;padding:8px;border-radius:8px;border:1px solid #4B0082;background:#f3e8ff;color:#4B0082;font-size:12px;font-weight:600;cursor:pointer;-webkit-tap-highlight-color:transparent;"> Apple Calendar (iPhone/iPad)</button>
+        <button onclick="document.getElementById('cal-help-google').style.display='block';document.getElementById('cal-help-apple').style.display='none';this.style.background='#4B0082';this.style.color='white';this.previousElementSibling.style.background='#f3e8ff';this.previousElementSibling.style.color='#4B0082';" style="flex:1;padding:8px;border-radius:8px;border:1px solid #4B0082;background:#f3e8ff;color:#4B0082;font-size:12px;font-weight:600;cursor:pointer;-webkit-tap-highlight-color:transparent;">📅 Google Calendar (Android)</button>
+      </div>
+
+      <div id="cal-help-apple" style="display:none;">
+        <div style="font-size:12px;color:#333;line-height:1.7;">
+          <p style="font-weight:700;color:#4B0082;margin:0 0 8px 0;">💡 Tip: Create a dedicated "IG Hops" calendar first so you can easily show or hide all your hop events at once.</p>
+          <p style="font-weight:600;margin:0 0 4px 0;">Set up your IG Hops calendar (one time):</p>
+          <ol style="margin:0 0 12px 0;padding-left:18px;">
+            <li>Open the <strong>Calendar</strong> app → tap <strong>Calendars</strong> at the bottom</li>
+            <li>Tap <strong>Add Calendar</strong> → name it <em>IG Hops</em> → pick a color → tap <strong>Done</strong></li>
+          </ol>
+          <p style="font-weight:600;margin:0 0 4px 0;">Import the file:</p>
+          <ol style="margin:0 0 12px 0;padding-left:18px;">
+            <li>Go to <strong>Settings</strong> → <strong>Apps</strong> → <strong>Calendar</strong> → <strong>Default Calendar</strong> → choose <em>IG Hops</em></li>
+            <li>Come back here and tap <strong>Add My Hops to Calendar</strong> to download the file</li>
+            <li>Open your <strong>Files</strong> app, find the downloaded <em>.ics</em> file, and tap it</li>
+            <li>Tap <strong>Add All</strong> when prompted — events will go into your IG Hops calendar</li>
+            <li>Go back to <strong>Settings → Calendar → Default Calendar</strong> and switch it back to your usual calendar</li>
+          </ol>
+          <p style="font-weight:600;margin:0 0 4px 0;">Show or hide hop events:</p>
+          <ol style="margin:0;padding-left:18px;">
+            <li>Open the <strong>Calendar</strong> app → tap <strong>Calendars</strong> at the bottom</li>
+            <li>Tap the checkmark next to <em>IG Hops</em> to hide or show all hop events</li>
+          </ol>
+        </div>
+      </div>
+
+      <div id="cal-help-google" style="display:none;">
+        <div style="font-size:12px;color:#333;line-height:1.7;">
+          <p style="font-weight:700;color:#4B0082;margin:0 0 8px 0;">💡 Tip: Create a dedicated "IG Hops" calendar first so you can easily show or hide all your hop events at once. Note: Google Calendar import requires a computer — you can't import a .ics file from the phone app.</p>
+          <p style="font-weight:600;margin:0 0 4px 0;">Set up your IG Hops calendar (one time, on computer):</p>
+          <ol style="margin:0 0 12px 0;padding-left:18px;">
+            <li>Go to <strong>calendar.google.com</strong> on a computer</li>
+            <li>In the left sidebar, click the <strong>+</strong> next to <em>Other calendars</em></li>
+            <li>Choose <strong>Create new calendar</strong> → name it <em>IG Hops</em> → click <strong>Create calendar</strong></li>
+          </ol>
+          <p style="font-weight:600;margin:0 0 4px 0;">Import the file (on computer):</p>
+          <ol style="margin:0 0 12px 0;padding-left:18px;">
+            <li>Come back here and tap/click <strong>Add My Hops to Calendar</strong> to download the file</li>
+            <li>Go to <strong>calendar.google.com</strong> → click the gear icon ⚙️ → <strong>Settings</strong></li>
+            <li>In the left menu click <strong>Import &amp; export</strong></li>
+            <li>Click <strong>Select file</strong> and choose the downloaded <em>.ics</em> file</li>
+            <li>Under <em>Add to calendar</em>, choose <strong>IG Hops</strong> from the dropdown</li>
+            <li>Click <strong>Import</strong> — your hop events will appear on all your devices automatically</li>
+          </ol>
+          <p style="font-weight:600;margin:0 0 4px 0;">Show or hide hop events:</p>
+          <ol style="margin:0;padding-left:18px;">
+            <li>In Google Calendar, find <em>IG Hops</em> in the left sidebar</li>
+            <li>Click the colored square next to <em>IG Hops</em> to hide or show all hop events</li>
+          </ol>
+        </div>
+      </div>
+    </div>
+  </div>` : '';
+  return `<div class="cal-hint">All hops for the month — <strong style="color:#4B0082;">yours in purple</strong>. Past days dimmed. Times in <strong>${tzLabel}</strong>. Updates automatically when hops are added.</div>
+  ${exportBar}
+  <div class="vcal-wrap">
+    <div class="vcal-hdr">${DAY_SHORT.map(d => `<div class="vcal-dn">${d}</div>`).join('')}</div>
+    <div class="vcal-cells">${cells}</div>
+  </div>`;
+}
+
+
+function renderHopGraphic(name, small) {
+  const url = getHopGraphicUrl(name);
+  if (!url) return small ? '' : '<div class="info-graphic">No graphic available yet</div>';
+  const style = small
+    ? 'width:100%;border-radius:8px;margin-bottom:8px;'
+    : 'width:100%;border-radius:10px;margin-bottom:10px;';
+  const fallback = getHopGraphicFallbackUrl(name);
+  // On error: try lh3 fallback once, then hide
+  const onerr = fallback
+    ? `this.onerror=function(){this.style.display='none'};this.src='${fallback}'`
+    : `this.style.display='none'`;
+  return `<img src="${url}" loading="lazy" style="${style}" onerror="${onerr}" />`;
+}
+
+// ═══════════════════════════════════════════════════════════════
+// HOP FREQUENCY SUMMARY CARD
+// ═══════════════════════════════════════════════════════════════
+
+const FREQ_CATS = [
+  { id: 'oneTime',    label: 'One-Time / Annual',   tagline: 'Great place to start!' },
+  { id: 'monthly',    label: 'Monthly',              tagline: 'Low commitment, once a month' },
+  { id: 'quarterly',  label: 'Quarterly',             tagline: '4 times a year' },
+  { id: 'twoThree',   label: '2–3 Times a Month',   tagline: 'Varies by how the calendar falls' },
+  { id: 'everyOther', label: 'Every Other Week',     tagline: 'Alternates weekly' },
+  { id: 'weekly',     label: 'Weekly',               tagline: 'Highest recurring frequency' },
+  { id: 'daily',      label: 'Daily',                tagline: 'Every day — highest commitment' },
+  { id: 'variable',   label: 'Variable Dates',       tagline: 'Dates change each month' },
+  { id: 'misc',       label: 'Other',                tagline: '' },
+];
+
+function getFreqCategory(rule) {
+  if (!rule) return 'misc';
+  switch (rule.type) {
+    case 'daily':       return 'daily';
+    case 'quarterly':  return 'quarterly';
+    case 'variable':    return 'variable';
+    case 'everyWeek':   return 'weekly';
+    case 'everyOther':  return 'everyOther';
+    case 'nthAndMth':   return 'twoThree';
+    case 'nth':
+    case 'lastWeekday':
+    case 'lastDay':
+    case 'fixed':       return 'monthly';
+    case 'annual':      return 'oneTime';
+    default:            return 'misc';
+  }
+}
+
+function formatFreqDateRange(startDate, endDate) {
+  const SHM = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  if (startDate && endDate) return `(${SHM[startDate.getMonth()]} ${startDate.getFullYear()} – ${SHM[endDate.getMonth()]} ${endDate.getFullYear()})`;
+  if (startDate) return `(from ${SHM[startDate.getMonth()]} ${startDate.getFullYear()})`;
+  if (endDate)   return `(through ${SHM[endDate.getMonth()]} ${endDate.getFullYear()})`;
+  return '';
+}
+
+function safeId(name) {
+  return name.replace(/[^a-zA-Z0-9_-]/g, '_');
+}
+
+function scrollToHopInfo(name) {
+  const id = 'info-card-' + safeId(name);
+  const el = document.getElementById(id);
+  if (!el) return;
+  // Expand the card if not already open
+  const key = 'info_' + name;
+  if (!infoExpanded[key]) {
+    infoExpanded[key] = true;
+    render();
+    // After render, scroll
+    setTimeout(() => {
+      const el2 = document.getElementById(id);
+      if (el2) el2.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 50);
+  } else {
+    el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+}
+
+function toggleFreqCat(catId) {
+  freqCatOpen[catId] = !freqCatOpen[catId];
+  render();
+}
+
+function getOneTimeDate(name, rule) {
+  // For annual rules with explicit month/date (e.g. "annual 5/5"), use the rule directly
+  if (rule && rule.type === 'annual' && rule.month && rule.date) {
+    const SHM = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+    return `${SHM[rule.month - 1]} ${rule.date}`;
+  }
+  // For "(see EVENTS tab)" hops (annual type but no month/date), fall through to EVENTS_CACHE
+  // For (see EVENTS tab) hops, look in EVENTS_CACHE for the selected month and beyond
+  const SHM = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  // Check current selected month and next 11 months for the first occurrence
+  for (let i = 0; i < 12; i++) {
+    const checkMonth = ((vMonth + i) % 12) + 1;
+    const checkYear  = vYear + Math.floor((vMonth + i) / 12);
+    const cacheKey   = `${checkYear}-${checkMonth}`;
+    const events     = EVENTS_CACHE[cacheKey] || [];
+    const ev = events.find(e => e.name === name);
+    if (ev) return `${SHM[checkMonth - 1]} ${ev.day}`;
+  }
+  return '';
+}
+
+function renderFrequencyCard() {
+  // Selected month as a comparable value for filtering
+  const selectedMonthStart = new Date(vYear, vMonth, 1);
+
+  // Group active hops by frequency category, filtering out past-ended hops
+  const groups = {};
+  FREQ_CATS.forEach(c => { groups[c.id] = []; });
+
+  ALL_HOPS.forEach(name => {
+    const sched = HOP_SCHEDULE[name];
+    const rule = sched ? sched.rule : null;
+    // Hide hop if its end date is before the selected month
+    if (sched && sched.endDate && sched.endDate < selectedMonthStart) return;
+    const cat = getFreqCategory(rule);
+    // For (see EVENTS tab) one-time hops: hide if no upcoming date found
+    if (cat === 'oneTime' && rule && rule.type === 'annual' && !rule.month) {
+      if (!getOneTimeDate(name, rule)) return;
+    }
+    groups[cat].push(name);
+  });
+
+  const catRows = FREQ_CATS.map(cat => {
+    const hops = groups[cat.id];
+    const isOpen = !!freqCatOpen[cat.id];
+    const isOneTime = cat.id === 'oneTime';
+    const hopItems = hops.length === 0
+      ? `<div class="freq-empty">None currently active</div>`
+      : hops.map(name => {
+          const sched = HOP_SCHEDULE[name];
+          const rule  = sched ? sched.rule : null;
+          const safeName = safe(name);
+          // One-time: show date only. All others: no time, no date.
+          const dateStr = isOneTime ? getOneTimeDate(name, rule) : '';
+          return `<div class="freq-hop-row">
+            <button class="freq-hop-link" onclick="scrollToHopInfo('${safeName}')">${name}</button>
+            ${dateStr ? `<span class="freq-hop-time">— ${dateStr}</span>` : ''}
+          </div>`;
+        }).join('');
+
+    return `<div class="freq-cat">
+      <div class="freq-cat-hdr" onclick="toggleFreqCat('${cat.id}')">
+        <span class="freq-cat-name">${cat.label}</span>
+        ${cat.tagline ? `<span class="freq-cat-tag">${cat.tagline}</span>` : ''}
+        <span class="freq-cat-arrow ${isOpen ? 'open' : ''}">&#9655;</span>
+      </div>
+      ${isOpen ? `<div class="freq-cat-list">${hopItems}</div>` : ''}
+    </div>`;
+  }).join('');
+
+  return `<div class="freq-sum-card">
+    <div class="freq-sum-hdr">
+      <div class="freq-sum-title">Hop Frequency Schedule</div>
+      <div class="freq-sum-sub">Not sure where to start? Browse hops by how often they occur.</div>
+    </div>
+    <div class="freq-sum-body">${catRows}</div>
+  </div>`;
+}
+
+async function viewHopSchedule(name) {
+  const sched = HOP_SCHEDULE[name];
+  const rule = sched ? sched.rule : null;
+
+  // Smart default window based on schedule type
+  let defaultMonths = 3;
+  if (rule) {
+    switch(rule.type) {
+      case 'daily':                           defaultMonths = 1;  break;
+      case 'everyWeek':                       defaultMonths = 2;  break;
+      case 'everyOtherDay':                   defaultMonths = 2;  break;
+      case 'everyOther': case 'nthAndMth':   defaultMonths = 3;  break;
+      case 'nth': case 'lastWeekday':
+      case 'lastDay': case 'fixed':          defaultMonths = 6;  break;
+      case 'quarterly': case 'annual':
+      case 'variable':                        defaultMonths = 12; break;
+    }
+  }
+
+  // Fetch all themes for this hop from THEMES tab
+  const allThemes = {}; // "YYYY-M-D" → theme text
+  try {
+    const url = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/gviz/tq?tqx=out:json&headers=1&sheet=THEMES`;
+    const resp = await fetch(url);
+    if (resp.ok) {
+      const rows = parseSheetJSON(await resp.text());
+      if (rows.length > 1) {
+        const header = rows[0].map(h => h.toUpperCase().trim());
+        const nameCol  = header.findIndex(h => h.includes('HOP') || h.includes('NAME'));
+        const dateCol  = header.findIndex(h => h.includes('DATE') && !h.includes('END'));
+        const themeCol = header.findIndex(h => h.includes('THEME'));
+        const endCol   = header.findIndex(h => h.includes('END'));
+        for (let i = 1; i < rows.length; i++) {
+          const row = rows[i];
+          if ((row[nameCol] || '').trim().toLowerCase() !== name.toLowerCase()) continue;
+          const startDate = parseFlexDate((row[dateCol] || '').trim());
+          if (!startDate) continue;
+          const endDateRaw = endCol >= 0 ? (row[endCol] || '').trim() : '';
+          const endDate = endDateRaw ? (parseFlexDate(endDateRaw) || startDate) : startDate;
+          const theme = (row[themeCol] || '').trim();
+          if (!theme) continue;
+          const cursor = new Date(startDate);
+          while (cursor <= endDate) {
+            allThemes[`${cursor.getFullYear()}-${cursor.getMonth()+1}-${cursor.getDate()}`] = theme;
+            cursor.setDate(cursor.getDate() + 1);
+          }
+        }
+      }
+    }
+  } catch(e) {}
+
+  // Fetch all EVENTS entries for this hop directly from the EVENTS tab
+  // (EVENTS_CACHE only has current + next month; this gets all future dates)
+  const allEvents = []; // { year, month, day, sub }
+  const allSkips = new Set(); // "year-month-day" (Repeat = skip rows)
+  try {
+    const url = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/gviz/tq?tqx=out:json&headers=1&sheet=EVENTS`;
+    const resp = await fetch(url);
+    if (resp.ok) {
+      const rows = parseSheetJSON(await resp.text());
+      if (rows.length > 1) {
+        const header   = rows[0].map(h => h.toUpperCase().trim());
+        const dateCol  = header.findIndex(h => h.includes('DATE'));
+        const nameCol  = header.findIndex(h => h.includes('HOP') || h.includes('NAME'));
+        const subCol   = header.findIndex(h => h.includes('SUB'));
+        const repeatCol = header.findIndex(h => h.includes('REPEAT'));
+        const activeCol = header.findIndex(h => h.includes('ACTIVE'));
+        for (let i = 1; i < rows.length; i++) {
+          const row = rows[i];
+          if ((row[nameCol] || '').trim().toLowerCase() !== name.toLowerCase()) continue;
+          if (activeCol >= 0 && (row[activeCol] || '').trim().toUpperCase() === 'NO') continue;
+          const startDate = parseFlexDate((row[dateCol] || '').trim());
+          if (!startDate) continue;
+          const repeat = repeatCol >= 0 ? (row[repeatCol] || '').trim().toLowerCase() : '';
+          const sub = subCol >= 0 ? (row[subCol] || '').trim() : '';
+          const today2 = new Date(); today2.setHours(0,0,0,0);
+          if (repeat === 'skip') {
+            allSkips.add(`${startDate.getFullYear()}-${startDate.getMonth()+1}-${startDate.getDate()}`);
+          } else if (repeat === 'annual') {
+            for (let yr = today2.getFullYear(); yr <= today2.getFullYear() + 1; yr++) {
+              allEvents.push({ year: yr, month: startDate.getMonth() + 1, day: startDate.getDate(), sub });
+            }
+          } else {
+            allEvents.push({ year: startDate.getFullYear(), month: startDate.getMonth() + 1, day: startDate.getDate(), sub });
+          }
+        }
+      }
+    }
+  } catch(e) {}
+
+  // Generate up to 12 months of occurrences (window selector filters in the print page)
+  const today = new Date(); today.setHours(0,0,0,0);
+  const maxEnd = new Date(today.getFullYear(), today.getMonth() + 12, 0);
+  const hopEnd   = (sched && sched.endDate && sched.endDate < maxEnd) ? sched.endDate : maxEnd;
+  // For everyOtherDay, use anchor as floor so full schedule always shows even if already started
+  const ruleFloor = (rule && rule.type === 'everyOtherDay' && rule.anchor) ? rule.anchor : null;
+  const hopStart = (sched && sched.startDate) ? sched.startDate : (ruleFloor || today);
+
+  const occurrences = [];
+  let cur = new Date(hopStart.getFullYear(), hopStart.getMonth(), 1);
+  const DAY_FULL = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+  const SHM = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+
+  while (cur <= hopEnd) {
+    const year = cur.getFullYear(), month = cur.getMonth() + 1;
+    let dates = rule ? computeDatesForRule(rule, year, month) : [];
+    if (sched && sched.startDate) dates = dates.filter(d => new Date(year, month-1, d, 12, 0, 0) >= sched.startDate);
+    if (sched && sched.endDate)   dates = dates.filter(d => new Date(year, month-1, d, 12, 0, 0) <= sched.endDate);
+    // Also include EVENTS entries for this hop/month (from full fetch, not just cache)
+    const evts = allEvents.filter(e => e.year === year && e.month === month);
+    evts.forEach(e => { if (!dates.includes(e.day)) dates.push(e.day); });
+    dates = dates.filter(d => !allSkips.has(`${year}-${month}-${d}`));
+    dates.sort((a,b) => a-b);
+    dates.forEach(day => {
+      const date = new Date(year, month-1, day, 12, 0, 0);
+      if (date >= hopStart && date <= hopEnd) {
+        // Theme: check THEMES tab first, fall back to EVENTS subtitle
+        const themeKey = `${year}-${month}-${day}`;
+        const evtEntry = evts.find(e => e.day === day);
+        const theme = allThemes[themeKey] || (evtEntry && evtEntry.sub) || '';
+        const iso   = `${year}-${String(month).padStart(2,'0')}-${String(day).padStart(2,'0')}`;
+        const label = `${DAY_FULL[date.getDay()]}, ${SHM[month-1]} ${day}, ${year}`;
+        occurrences.push({ iso, label, theme });
+      }
+    });
+    cur.setMonth(cur.getMonth() + 1);
+  }
+
+  const hasThemes = occurrences.some(o => o.theme);
+  const tzLabel   = getTZLabel();
+  const time      = sched && sched.timeET ? convertTime(parseSheetTime(sched.timeET)) : '';
+  const rowsHTML = occurrences.map(o =>
+    `<tr data-date="${o.iso}">
+      <td>${o.label}</td>
+      ${hasThemes ? `<td>${o.theme || ''}</td>` : ''}
+    </tr>`
+  ).join('');
+
+  const body = `<!DOCTYPE html><html><head><title>${name} — Schedule</title>
+  <style>
+    body{font-family:Arial,sans-serif;padding:24px 28px;color:#2d0050;max-width:700px;margin:0 auto;}
+    h1{font-size:18px;color:#4B0082;margin:0 0 4px;}
+    .meta{font-size:13px;color:#666;margin-bottom:16px;}
+    .controls{display:flex;align-items:center;gap:12px;margin-bottom:14px;flex-wrap:wrap;}
+    label{font-size:13px;color:#4B0082;font-weight:500;}
+    select{font-size:13px;border:1px solid #AFA9EC;border-radius:8px;padding:4px 8px;color:#2d0050;}
+    .count{font-size:12px;color:#9d6bbf;font-style:italic;}
+    table{border-collapse:collapse;width:100%;}
+    th{background:#EEEDFE;color:#3C3489;padding:8px 12px;text-align:left;font-size:13px;border-bottom:1px solid #CECBF6;}
+    td{padding:7px 12px;font-size:13px;border-bottom:1px solid #f0e8f8;}
+    tr:last-child td{border-bottom:none;}
+    .empty{color:#999;font-style:italic;font-size:13px;margin-top:12px;}
+    .print-btn{background:#4B0082;color:white;border:none;padding:7px 18px;border-radius:20px;cursor:pointer;font-size:13px;}
+    @media print{.controls{display:none;} .print-btn{display:none;}}
+  </style>
+  </head><body>
+  <h1>${name}</h1>
+  <p class="meta">${time || ''}</p>
+  <div class="controls">
+    <button class="print-btn" onclick="window.print()">🖨️ Print</button>
+    <label>Show next:
+      <select onchange="filterRows(this.value)">
+        <option value="1">1 month</option>
+        <option value="3" ${defaultMonths <= 3 ? 'selected' : ''}>3 months</option>
+        <option value="6" ${defaultMonths === 6 ? 'selected' : ''}>6 months</option>
+        <option value="12" ${defaultMonths >= 12 ? 'selected' : ''}>12 months</option>
+      </select>
+    </label>
+    <span class="count" id="count"></span>
+  </div>
+  <table>
+    <thead><tr>
+      <th>Date</th>
+      ${hasThemes ? '<th>Theme</th>' : ''}
+    </tr></thead>
+    <tbody id="tbody">${rowsHTML}</tbody>
+  </table>
+  <p class="empty" id="empty" style="display:none;">No occurrences in this window.</p>
+  <script>
+    function filterRows(months) {
+      const cutoff = new Date();
+      cutoff.setMonth(cutoff.getMonth() + parseInt(months));
+      cutoff.setHours(23,59,59,999);
+      let visible = 0;
+      document.querySelectorAll('#tbody tr').forEach(tr => {
+        const show = new Date(tr.dataset.date + 'T00:00:00') <= cutoff;
+        tr.style.display = show ? '' : 'none';
+        if (show) visible++;
+      });
+      document.getElementById('count').textContent = visible + ' occurrence' + (visible !== 1 ? 's' : '');
+      document.getElementById('empty').style.display = visible === 0 ? '' : 'none';
+    }
+    filterRows(${defaultMonths});
+  <\/script>
+  </body></html>`;
+
+  const w = window.open('', '_blank');
+  if (w) { w.document.write(body); w.document.close(); }
+}
+
+function renderInfo() {
+  let html = renderFrequencyCard();
+  html += `<p class="info-intro">Tap any hop to see its full description and how to join on Instagram.</p>`;
+  html += ALL_HOPS.map(name => {
+    const info = HOP_INFO[name];
+    const key = 'info_' + name;
+    const safeKey = safe(key);
+    const isOpen = !!infoExpanded[key];
+    const dms = info ? parseDMs(info.dm) : [];
+    return `<div class="info-card" id="info-card-${safeId(name)}">
+      <div class="info-card-top" onclick="toggleInfoExpand('${safeKey}')">
+        <div style="flex:1;min-width:0;">
+          <div class="info-hop-name">${name}</div>
+          ${dms.length ? `<div class="info-contact-line">DM: ${dms.map(d => `<a href="${d.url}" target="_blank" style="color:#4B0082;text-decoration:none;">${d.handle}</a>`).join(' or ')}</div>` : ''}
+        </div>
+        <span class="info-arrow ${isOpen ? 'open' : ''}">&#9655;</span>
+      </div>
+      ${isOpen && info ? `<div class="info-body">
+       ${renderHopGraphic(name)}
+        <div class="info-desc">${info.desc}</div>
+        ${buildDMLinks(info.dm)}
+        <button class="view-sched-btn" onclick="event.stopPropagation();viewHopSchedule('${safe(name)}')">📅 View Schedule</button>
+      </div>` : ''}
+    </div>`;
+  }).join('');
+  return html;
+}
+
+function renderPrint() {
+  const mn = MONTH_NAMES[vMonth];
+  const tzLabel = getTZLabel();
+  const myCount = ALL_HOPS.filter(n => joined[n]).length;
+  return `
+  <div class="print-section" style="background:linear-gradient(135deg,rgba(243,232,255,0.7),rgba(255,255,255,0.95));border-color:#c9a7e8;">
+    <h3 style="font-size:15px;color:#4B0082;">⭐ Print My Schedule</h3>
+    <p>Your joined hops only (${myCount} hops) — compact table with task checkboxes and notes. Perfect for printing or saving as PDF.</p>
+    <label style="display:flex;align-items:center;gap:8px;font-size:12px;color:#555;margin:10px 0 12px;cursor:pointer;">
+      <input type="checkbox" id="print-include-past" style="width:15px;height:15px;accent-color:#4B0082;">
+      Include hops that have already passed this month
+    </label>
+    <button class="print-btn" style="background:#4B0082;color:#fff;border-color:#4B0082;font-weight:700;" onclick="printSchedule()">🖨️ Print My Schedule — ${mn}</button>
+  </div>
+  <div class="print-section" style="background:linear-gradient(135deg,rgba(255,240,250,0.8),rgba(243,232,255,0.7));border-color:#e0a0d0;">
+    <h3 style="font-size:15px;color:#9d2089;">🗓️ Print My Calendar View</h3>
+    <p style="color:#7b2fbe;">Colorful monthly calendar showing only your joined hops. Great for printing or saving as PDF!</p>
+    <button class="print-btn" style="background:linear-gradient(135deg,#9d2089,#4B0082);color:#fff;border-color:#4B0082;font-weight:700;" onclick="printCalendarMySchedule()">🗓️ Print My Calendar View — ${mn}</button>
+  </div>
+  <div class="print-section">
+    <h3>Print full list view</h3>
+    <p>All hops for ${mn} with times in ${tzLabel}. Your joined hops highlighted.</p>
+    <button class="print-btn" onclick="printList()">Print / Save as PDF — full list</button>
+  </div>
+  <div class="print-section">
+    <h3>Print calendar view</h3>
+    <p>Full monthly calendar grid for ${mn} (all hops).</p>
+    <button class="print-btn" onclick="printCal()">Print / Save as PDF — calendar</button>
+  </div>
+  <div class="print-section" style="background:rgba(243,232,255,0.5);border-color:#dcc6f0;">
+    <h3>How printing works</h3>
+    <p style="color:#7b2fbe;">Each button opens a print-ready page in a new tab. Use <strong>File → Print</strong> or the share icon → <strong>Save as PDF</strong>.</p>
+  </div>`;
+}
+
+function printSchedule() {
+  const mn = MONTH_NAMES[vMonth];
+  const tzLabel = getTZLabel();
+  const myHops = ALL_HOPS.filter(n => joined[n]);
+
+  if (myHops.length === 0) {
+    alert("You haven't joined any hops yet! Go to All Hops and tap the circle next to the hops you've joined.");
+    return;
+  }
+
+  const includePast = document.getElementById('print-include-past')?.checked ?? false;
+
+  // Build rows: one per hop occurrence, sorted by day
+  const rows = [];
+  const today0 = new Date(new Date().setHours(0,0,0,0));
+  const scheduledDays = [...new Set(HOP_DATES.filter(h => joined[h.name]).map(h => h.day))].sort((a,b)=>a-b);
+  scheduledDays.forEach(d => {
+    const wd = DAY_SHORT[new Date(vYear, vMonth, d).getDay()];
+    const isPast = new Date(vYear, vMonth, d) < today0;
+    if (isPast && !includePast) return;
+    HOP_DATES.filter(h => h.day === d && joined[h.name]).forEach(h => {
+      const taskIndices = getTasksForHop(h.name); // array of indices e.g. [0,1,2,3,4,5,6,7]
+      const ok = okey(d, h.name, h.sub);
+      const taskCells = ALL_TASKS.map((t, i) => {
+        if (!taskIndices.includes(i)) return '<td class="tc na"></td>';
+        if (i === 0) {
+          // Roll call — three states
+          const rcVal = tasksDone[tkey(ok, 0)];
+          const rcState = (rcVal === 'yes' || rcVal === true) ? 'yes' : rcVal === 'no' ? 'no' : null;
+          if (rcState === 'yes') return `<td class="tc rc-yes">&#10003;</td>`;
+          if (rcState === 'no')  return `<td class="tc rc-no">&#10007;</td>`;
+          return `<td class="tc"></td>`;
+        }
+        const done = !!tasksDone[tkey(ok, i)];
+        return `<td class="tc ${done ? "done" : ""}">${done ? "&#10003;" : ""}</td>`;
+      }).join("");
+      const name = h.sub ? `${h.name} – ${h.sub}` : h.theme ? `${h.name} – ${h.theme}` : h.name;
+      const time = convertTime(h.et);
+      const noteVal = notes[nkey(d, h.name, h.sub)] || '';
+      rows.push(`<tr class="${isPast ? "past" : ""}">
+        <td class="date-cell">${wd} ${mn.slice(0,3)} ${d}</td>
+        <td class="name-cell">${name}</td>
+        <td class="time-cell">${time}</td>
+        ${taskCells}
+        <td class="notes-cell">${noteVal}</td>
+      </tr>`);
+    });
+  });
+
+  // Short column headers for task columns
+  const shortLabels = ["Roll Call","Art","Photos","Post","Sched.","Posted","Hopped","Mailed"];
+  const taskHeaders = ALL_TASKS.map((t, i) =>
+    `<th class="th-task">${shortLabels[i] || t.label}</th>`
+  ).join("") + `<th class="th-notes">Notes</th>`;
+
+  const html = `<!DOCTYPE html><html><head>
+  <meta charset="utf-8">
+  <title>My Schedule — ${mn} ${vYear}</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: Arial, sans-serif; font-size: 11px; color: #222; padding: 16px 20px; }
+    .page-header { display: flex; align-items: flex-end; justify-content: space-between; margin-bottom: 10px; padding-bottom: 8px; border-bottom: 3px solid #4B0082; }
+    .page-title { font-size: 20px; font-weight: 800; color: #4B0082; line-height: 1.1; }
+    .page-subtitle { font-size: 10px; color: #9d6bbf; margin-top: 3px; }
+    .hop-badge { display: inline-block; background: #4B0082; color: #fff; font-size: 9px; font-weight: 700; border-radius: 8px; padding: 2px 8px; }
+    table { width: 100%; border-collapse: collapse; margin-top: 4px; }
+    th { background: #4B0082; color: #fff; font-size: 9px; font-weight: 700; padding: 5px 4px; text-align: center; border: 1px solid #3a006f; white-space: nowrap; }
+    th.th-left { text-align: left; padding-left: 6px; }
+    td { border: 1px solid #e0d0f0; padding: 4px 5px; vertical-align: middle; }
+    tr:nth-child(even) td { background: #faf5ff; }
+    tr.past td { color: #aaa; }
+    .date-cell { white-space: nowrap; color: #4B0082; font-weight: 700; font-size: 9.5px; width: 68px; }
+    .name-cell { font-weight: 600; color: #2d0050; font-size: 10px; min-width: 180px; }
+    tr.past .name-cell { color: #bbb; font-weight: 400; }
+    .time-cell { white-space: nowrap; color: #7b2fbe; font-size: 9.5px; width: 52px; text-align: center; }
+    .tc { width: 36px; text-align: center; font-size: 12px; color: #7c3aed; font-weight: 700; }
+    .tc.na { background: #f0f0f0; }
+    .tc.done { background: #f3e8ff; color: #4B0082; }
+    .tc.rc-yes { background: #d1fae5; color: #059669; font-weight: 700; }
+    .tc.rc-no  { background: #fee2e2; color: #DC2626; font-weight: 700; }
+    .th-notes { text-align: left; padding-left: 6px; }
+    .notes-cell { font-size: 9px; color: #555; font-style: italic; }
+    .page-footer { margin-top: 10px; font-size: 8px; color: #bbb; text-align: center; }
+    @media print { body { padding: 10px 14px; } @page { margin: 0.5in; } }
+  </style></head><body>
+  <div class="page-header">
+    <div>
+      <div class="page-title">My Schedule — ${mn} ${vYear}</div>
+      <div class="page-subtitle">Times in ${tzLabel} &nbsp;&middot;&nbsp; craftyengineer.com &nbsp;&middot;&nbsp; @craftyengineer &nbsp;&middot;&nbsp; @cardmakingIGHOPHQ</div>
+    </div>
+    <div style="text-align:right;"><span class="hop-badge">${myHops.length} hops joined</span></div>
+  </div>
+  <table>
+    <thead><tr>
+      <th class="th-left">Date</th>
+      <th class="th-left">Hop</th>
+      <th>Time</th>
+      ${taskHeaders}
+    </tr></thead>
+    <tbody>${rows.join("")}</tbody>
+  </table>
+  <div class="page-footer">
+    CraftyEngineer’s Card Making IG Hop Planner &nbsp;&middot;&nbsp; &#10003; = completed &nbsp;&middot;&nbsp; grey = not applicable for this hop
+  </div>
+  </body></html>`;
+
+  const w = window.open("", "_blank");
+  w.document.write(html);
+  w.document.close();
+  setTimeout(() => w.print(), 600);
+}
+
+function printList() {
+  const mn = MONTH_NAMES[vMonth];
+  const tzLabel = getTZLabel();
+  const byDay = {};
+  HOP_DATES.forEach(h => { if (!byDay[h.day]) byDay[h.day] = []; byDay[h.day].push(h); });
+  const days = Object.keys(byDay).map(Number).sort((a,b) => a-b);
+  let body = `<html><head><title>${mn} ${vYear} IG Hops – List View</title>
+  <style>body{font-family:Arial,sans-serif;padding:30px;max-width:700px;margin:0 auto;}
+  h1{font-size:28px;margin-bottom:2px;color:#4B0082;} .sub{font-size:13px;color:#666;margin-bottom:20px;}
+  .day{font-weight:bold;font-size:14px;color:#4B0082;margin-top:14px;margin-bottom:4px;border-bottom:2px solid #e0d0f0;padding-bottom:3px;}
+  .hop{font-size:12px;padding:4px 0 4px 12px;color:#222;border-bottom:1px solid #f0f0f0;}
+  .hop.joined{background:#f3e8ff;color:#2d0050;font-weight:500;border-left:3px solid #4B0082;padding-left:9px;}
+  .footer{margin-top:30px;font-size:11px;color:#999;text-align:center;}
+  @media print{body{padding:15px;}}</style></head><body>
+  <h1>${mn} ${vYear} IG Hops</h1>
+  <div class="sub">Visit @cardmakingIGHOPHQ for details · Times in ${tzLabel} · Created by @craftyengineer</div>`;
+  days.forEach(d => {
+    const wd = DAY_NAMES[new Date(vYear,vMonth,d).getDay()];
+    body += `<div class="day">${wd}, ${mn} ${d}</div>`;
+    byDay[d].forEach(h => {
+      const isJ = !!joined[h.name];
+      const timeStr = convertTime(h.et);
+      const label = h.sub ? `${h.name} – ${h.sub} (${timeStr})` : h.theme ? `${h.name} – ${h.theme} (${timeStr})` : `${h.name} (${timeStr})`;
+      body += `<div class="hop ${isJ ? 'joined' : ''}">${d}: ${label}</div>`;
+    });
+  });
+  body += `<div class="footer">craftyengineer.com &nbsp;·&nbsp; Join our crafty chat group to get printable PDFs of all the hops (DM to join)</div></body></html>`;
+  const w = window.open('','_blank'); w.document.write(body); w.document.close(); setTimeout(() => w.print(), 500);
+}
+
+function printCal() {
+  const mn = MONTH_NAMES[vMonth];
+  const tzLabel = getTZLabel();
+  const firstDay = new Date(vYear,vMonth,1).getDay();
+  const daysInMonth = new Date(vYear,vMonth+1,0).getDate();
+  const byDay = {};
+  HOP_DATES.forEach(h => { if (!byDay[h.day]) byDay[h.day] = []; byDay[h.day].push(h); });
+  let rows = '<tr>';
+  for (let i = 0; i < firstDay; i++) rows += `<td></td>`;
+  let col = firstDay;
+  for (let d = 1; d <= daysInMonth; d++) {
+    const hops = byDay[d] || [];
+    const hopHtml = hops.map(h => {
+      const isJ = !!joined[h.name];
+      const timeStr = convertTime(h.et);
+      const label = h.sub ? `${h.name} — ${h.sub} (${timeStr})` : h.theme ? `${h.name} — ${h.theme} (${timeStr})` : h.name + ' (' + timeStr + ')';
+      return `<div style="font-size:7.5px;line-height:1.35;padding:1px 2px;margin-bottom:1px;border-radius:2px;${isJ ? 'background:#f3e8ff;color:#2d0050;font-weight:bold;border-left:2px solid #4B0082;padding-left:2px;' : 'color:#555;'}">${label}</div>`;
+    }).join('');
+    rows += `<td style="border:1px solid #e0d0f0;padding:4px;vertical-align:top;min-height:90px;">
+      <div style="font-size:13px;font-weight:bold;color:#4B0082;margin-bottom:3px;">${d}</div>${hopHtml}</td>`;
+    col++;
+    if (col % 7 === 0 && d < daysInMonth) rows += '</tr><tr>';
+  }
+  const rem = (7 - (col % 7)) % 7;
+  for (let i = 0; i < rem; i++) rows += `<td style="border:1px solid #e0d0f0;"></td>`;
+  rows += '</tr>';
+  const body = `<html><head><title>${mn} ${vYear} IG Hops – Calendar</title>
+  <style>body{font-family:Arial,sans-serif;padding:15px;}h1{font-size:24px;margin-bottom:2px;color:#4B0082;}
+  .sub{font-size:12px;color:#666;margin-bottom:12px;}table{width:100%;border-collapse:collapse;}
+  th{background:#4B0082;color:white;font-size:11px;padding:5px;border:1px solid #4B0082;text-align:center;}
+  .footer{margin-top:14px;font-size:10px;color:#999;text-align:center;}
+  @media print{body{padding:8px;}}</style></head><body>
+  <h1>${mn} ${vYear} IG Hops</h1>
+  <div class="sub">Visit @cardmakingIGHOPHQ for details &nbsp;·&nbsp; Times in ${tzLabel} &nbsp;·&nbsp; Purple = your joined hops &nbsp;·&nbsp; craftyengineer.com</div>
+  <table><tr>${DAY_NAMES.map(d => `<th>${d}</th>`).join('')}</tr>${rows}</table>
+  <div class="footer">Created by @craftyengineer &nbsp;·&nbsp; Join our crafty chat group to get printable PDFs (DM to join)</div>
+  </body></html>`;
+  const w = window.open('','_blank'); w.document.write(body); w.document.close(); setTimeout(() => w.print(), 500);
+}
+
+function printCalendarMySchedule() {
+  const mn = MONTH_NAMES[vMonth];
+  const tzLabel = getTZLabel();
+  const myHops = ALL_HOPS.filter(n => joined[n]);
+
+  if (myHops.length === 0) {
+    alert("You haven't joined any hops yet! Go to All Hops and tap the circle next to the hops you've joined.");
+    return;
+  }
+
+  const firstDay = new Date(vYear, vMonth, 1).getDay();
+  const daysInMonth = new Date(vYear, vMonth + 1, 0).getDate();
+  const today = new Date();
+  const isCurrent = today.getFullYear() === vYear && today.getMonth() === vMonth;
+
+  // Build byDay — only joined hops
+  const byDay = {};
+  HOP_DATES.filter(h => joined[h.name]).forEach(h => {
+    if (!byDay[h.day]) byDay[h.day] = [];
+    byDay[h.day].push(h);
+  });
+
+  // Assign a consistent color index to each hop name
+  const hopColorMap = {};
+  let colorIdx = 0;
+  const PILL_COLORS = [
+    { bg: '#fce7f3', text: '#831843', border: '#f9a8d4' }, // pink
+    { bg: '#fef3c7', text: '#78350f', border: '#fcd34d' }, // amber
+    { bg: '#d1fae5', text: '#064e3b', border: '#6ee7b7' }, // green
+    { bg: '#e0f2fe', text: '#0c4a6e', border: '#7dd3fc' }, // sky
+    { bg: '#ede9fe', text: '#4c1d95', border: '#c4b5fd' }, // violet
+    { bg: '#fee2e2', text: '#7f1d1d', border: '#fca5a5' }, // red
+    { bg: '#ecfccb', text: '#365314', border: '#a3e635' }, // lime
+    { bg: '#fff7ed', text: '#7c2d12', border: '#fdba74' }, // orange
+    { bg: '#f0fdf4', text: '#14532d', border: '#86efac' }, // emerald
+    { bg: '#fdf4ff', text: '#701a75', border: '#e879f9' }, // fuchsia
+    { bg: '#f0f9ff', text: '#0c4a6e', border: '#38bdf8' }, // light blue
+    { bg: '#fefce8', text: '#713f12', border: '#fde047' }, // yellow
+  ];
+
+  // Sort joined hops by name so color assignment is stable
+  [...myHops].sort().forEach(name => {
+    hopColorMap[name] = colorIdx % PILL_COLORS.length;
+    colorIdx++;
+  });
+
+  // Build calendar grid cells
+  let cellsHtml = '';
+
+  // Empty leading cells
+  for (let i = 0; i < firstDay; i++) {
+    cellsHtml += `<td class="cal-cell empty"></td>`;
+  }
+
+  let col = firstDay;
+  for (let d = 1; d <= daysInMonth; d++) {
+    const hops = byDay[d] || [];
+    const isPast = isCurrent && d < today.getDate();
+    const isToday = isCurrent && d === today.getDate();
+    const wd = DAY_SHORT[new Date(vYear, vMonth, d).getDay()];
+
+    const hopPills = hops.map(h => {
+      const ci = hopColorMap[h.name] !== undefined ? hopColorMap[h.name] : 0;
+      const c = PILL_COLORS[ci];
+      const timeStr = convertTime(h.et);
+      const label = h.sub ? h.sub : h.theme ? `${h.name} — ${h.theme}` : h.name;
+      const ok = okey(d, h.name, h.sub);
+      const taskIndices = getTasksForHop(h.name);
+      const doneCount = taskIndices.filter(i => tasksDone[tkey(ok, i)]).length;
+      const progBadge = doneCount > 0
+        ? `<span style="font-size:7px;background:rgba(75,0,130,0.15);color:#4B0082;border-radius:8px;padding:0 4px;margin-left:3px;font-weight:700;">${doneCount}/${taskIndices.length}</span>`
+        : '';
+      return `<div style="background:${c.bg};color:${c.text};border:1px solid ${c.border};border-radius:5px;padding:2px 5px;margin-bottom:2px;font-size:8.5px;line-height:1.35;font-weight:600;">
+        <span style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%;">${label}${progBadge}</span>
+        <span style="font-size:7.5px;font-weight:400;opacity:0.8;">${timeStr}</span>
+      </div>`;
+    }).join('');
+
+    const numStyle = isToday
+      ? `background:#4B0082;color:white;border-radius:50%;width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;font-size:11px;font-weight:800;`
+      : `font-size:12px;font-weight:700;color:${isPast ? '#bbb' : '#4B0082'};`;
+
+    cellsHtml += `<td class="cal-cell${isPast ? ' past' : ''}${isToday ? ' today' : ''}${hops.length === 0 ? ' no-hops' : ''}">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:3px;">
+        <span style="${numStyle}">${d}</span>
+        <span style="font-size:7.5px;color:#c9a7e8;font-weight:500;">${wd}</span>
+      </div>
+      ${hopPills}
+    </td>`;
+
+    col++;
+    if (col % 7 === 0 && d < daysInMonth) {
+      cellsHtml += '</tr><tr>';
+    }
+  }
+
+  // Trailing empty cells to complete the last row
+  const rem = (7 - (col % 7)) % 7;
+  for (let i = 0; i < rem; i++) {
+    cellsHtml += `<td class="cal-cell empty"></td>`;
+  }
+
+  const html = `<!DOCTYPE html><html><head>
+  <meta charset="utf-8">
+  <title>My Hop Calendar — ${mn} ${vYear}</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: -apple-system, Arial, sans-serif; background: white; color: #222; }
+    .page { padding: 10px 14px 6px; }
+
+    /* Header */
+    .page-header {
+      background: linear-gradient(135deg, #4B0082 0%, #9d2089 60%, #FF6B9D 100%);
+      border-radius: 14px;
+      padding: 10px 16px 8px;
+      margin-bottom: 8px;
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .header-left { flex: 1; }
+    .page-title { font-size: 17px; font-weight: 800; color: white; line-height: 1.15; letter-spacing: -0.3px; }
+    .page-subtitle { font-size: 10px; color: rgba(255,255,255,0.75); margin-top: 3px; }
+    .month-badge {
+      background: rgba(255,255,255,0.22);
+      border: 2px solid rgba(255,255,255,0.45);
+      border-radius: 12px;
+      padding: 8px 16px;
+      text-align: center;
+      flex-shrink: 0;
+    }
+    .month-badge .month-name { font-size: 18px; font-weight: 800; color: white; line-height: 1; }
+    .month-badge .year-name { font-size: 11px; color: rgba(255,255,255,0.75); margin-top: 2px; }
+    .hop-count-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      background: rgba(255,255,255,0.18);
+      border: 1px solid rgba(255,255,255,0.35);
+      border-radius: 20px;
+      padding: 3px 10px;
+      font-size: 10px;
+      color: white;
+      font-weight: 600;
+      margin-top: 7px;
+    }
+
+    /* Calendar table */
+    .cal-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+    .cal-dow { background: linear-gradient(180deg,#4B0082,#6a0dad); color: white; font-size: 10px; font-weight: 700; padding: 6px 4px; text-align: center; border: 1px solid #6a0dad; letter-spacing: 0.04em; }
+    .cal-cell {
+      border: 1px solid #ede8f8;
+      padding: 4px 3px 3px;
+      vertical-align: top;
+      height: 72px;
+      background: white;
+    }
+    .cal-cell.past { background: #fafafa; }
+    .cal-cell.past .vcal-hop { opacity: 0.6; }
+    .cal-cell.today { background: #fdf8ff; border: 2px solid #4B0082; }
+    .cal-cell.empty { background: #faf8ff; }
+    .cal-cell.no-hops { background: #fdfdff; }
+
+    /* Footer */
+    .page-footer { margin-top: 4px; font-size: 8px; color: #ccc; text-align: center; }
+
+    @media print {
+      body { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+      .page { padding: 6px 8px 4px; }
+      @page { margin: 0.3in; size: landscape; }
+    }
+  </style></head><body>
+  <div class="page">
+
+    <div class="page-header">
+      <div class="header-left">
+        <div class="page-title">CraftyEngineer's<br>IG Hop Planner</div>
+        <div class="page-subtitle">@craftyengineer &nbsp;·&nbsp; @cardmakingIGHOPHQ &nbsp;·&nbsp; Times in ${tzLabel}</div>
+        <div class="hop-count-badge">🎨 My Schedule &nbsp;·&nbsp; ${myHops.length} hops joined</div>
+      </div>
+      <div class="month-badge">
+        <div class="month-name">${mn}</div>
+        <div class="year-name">${vYear}</div>
+      </div>
+    </div>
+
+    <table class="cal-table">
+      <tr>${DAY_SHORT.map(d => `<th class="cal-dow">${d}</th>`).join('')}</tr>
+      <tr>${cellsHtml}</tr>
+    </table>
+
+    <div class="page-footer">
+      CraftyEngineer's Card Making IG Hop Planner &nbsp;·&nbsp; craftyengineer.com &nbsp;·&nbsp; @craftyengineer
+    </div>
+  </div>
+  </body></html>`;
+
+  const w = window.open('', '_blank');
+  w.document.write(html);
+  w.document.close();
+  setTimeout(() => w.print(), 700);
+}
+
+// ═══════════════════════════════════════════════════════════════
+// CALENDAR EXPORT (.ics)
+// ═══════════════════════════════════════════════════════════════
+function exportCalendar() {
+  const allMonths = document.getElementById('ics-all-months')?.checked ?? false;
+  const myHops = ALL_HOPS.filter(n => joined[n]);
+  if (myHops.length === 0) {
+    alert("You haven't joined any hops yet! Go to All Hops and tap the circle next to each hop you've joined.");
+    return;
+  }
+
+  // Collect hop dates across desired months
+  let allDates = [];
+  if (allMonths) {
+    // Current month through December of current year, plus all of next year
+    for (let m = vMonth + 1; m <= 12; m++) {
+      allDates.push(...getHopDates(vYear, m).map(h => ({ ...h, year: vYear, month: m })));
+    }
+    for (let m = 1; m <= 12; m++) {
+      allDates.push(...getHopDates(vYear + 1, m).map(h => ({ ...h, year: vYear + 1, month: m })));
+    }
+  } else {
+    allDates = getHopDates(vYear, vMonth + 1).map(h => ({ ...h, year: vYear, month: vMonth + 1 }));
+  }
+
+  // Filter to only joined hops
+  const myDates = allDates.filter(h => joined[h.name]);
+  if (myDates.length === 0) {
+    alert(`No joined hops found for ${allMonths ? 'upcoming months' : MONTH_NAMES[vMonth]}. Make sure you've selected hops in the All Hops tab.`);
+    return;
+  }
+
+  // Build .ics content
+  const now = new Date();
+  const stamp = now.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+  let ics = [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'PRODID:-//CraftyEngineer//IG Hop Planner//EN',
+    'X-WR-CALNAME:IG Hops',
+    'X-WR-CALDESC:Card Making Instagram Hop Schedule from CraftyEngineer',
+    'CALSCALE:GREGORIAN',
+  ];
+
+  myDates.forEach((h, idx) => {
+    const mm = String(h.month).padStart(2, '0');
+    const dd = String(h.day).padStart(2, '0');
+    const dateStr = `${h.year}${mm}${dd}`;
+    const title = h.sub ? `${h.name} — ${h.sub}` : h.theme ? `${h.name} — ${h.theme}` : h.name;
+    const uid = `hop-${dateStr}-${idx}-${h.name.replace(/[^a-zA-Z0-9]/g, '')}@craftyengineer`;
+
+    // Description with DM info if available
+    const info = HOP_INFO[h.name];
+    let desc = '';
+    if (info) {
+      desc = (info.desc || '').replace(/\n/g, '\\n');
+      if (info.dm) desc += '\\n\\nDM: ' + info.dm;
+    }
+
+    ics.push('BEGIN:VEVENT');
+    ics.push(`UID:${uid}`);
+    ics.push(`DTSTAMP:${stamp}`);
+
+    if (h.et) {
+      // Convert ET time to user's selected timezone
+      let hour = h.et.h;
+      if (h.et.p === 'P' && hour !== 12) hour += 12;
+      if (h.et.p === 'A' && hour === 12) hour = 0;
+      const min = h.et.m || 0;
+      // Build a date in ET, then convert to user's TZ
+      const refDate = `${h.year}-${mm}-${dd}T${String(hour).padStart(2,'0')}:${String(min).padStart(2,'0')}:00`;
+      const tz = userTZ || 'America/New_York';
+      // Get UTC ms from ET interpretation
+      const etLocal = new Date(refDate);
+      const etOffset = new Date(etLocal.toLocaleString('en-US', {timeZone:'America/New_York'}));
+      const utcMs = etLocal.getTime() + (etLocal - etOffset);
+      // Get full local date/time in user's timezone (date may shift!)
+      const localDt = new Date(utcMs);
+      const localDateStr = localDt.toLocaleString('en-US', {timeZone: tz, year:'numeric', month:'2-digit', day:'2-digit', hour:'numeric', minute:'2-digit', hour12:false});
+      const [datePart, timePart] = localDateStr.split(', ');
+      const [lm, ld, ly] = datePart.split('/');
+      const [lhr, lmn] = timePart.split(':');
+      const localHour = parseInt(lhr) % 24;
+      const localMin = parseInt(lmn);
+      const localDateIcs = `${ly}${lm}${ld}`;
+      const timeStr = `${String(localHour).padStart(2, '0')}${String(localMin).padStart(2, '0')}00`;
+      ics.push(`DTSTART;TZID=${tz}:${localDateIcs}T${timeStr}`);
+      // 1 hour duration
+      ics.push('DURATION:PT1H');
+    } else {
+      // All-day event for "Anytime" hops
+      ics.push(`DTSTART;VALUE=DATE:${dateStr}`);
+      ics.push(`DTEND;VALUE=DATE:${dateStr}`);
+    }
+
+    ics.push(`SUMMARY:${title}`);
+    if (desc) ics.push(`DESCRIPTION:${desc}`);
+    ics.push('END:VEVENT');
+  });
+
+  ics.push('END:VCALENDAR');
+
+  // Download the file
+  const blob = new Blob([ics.join('\r\n')], { type: 'text/calendar;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  const monthSlug = allMonths ? 'all' : MONTH_NAMES[vMonth].toLowerCase();
+  a.download = `ig-hops-${monthSlug}-${vYear}.ics`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+// ═══════════════════════════════════════════════════════════════
+// MAIN RENDER
+// ═══════════════════════════════════════════════════════════════
+function render() {
+  // Reset the ok index map each render so it doesn't grow unboundedly
+  Object.keys(_okMap).forEach(k => delete _okMap[k]);
+  _okIdx = 0;
+  HOP_DATES = getHopDates(vYear, vMonth + 1);
+  document.getElementById('month-label').textContent = MONTH_NAMES[vMonth] + ' ' + vYear;
+  // Sync tab button highlight to activeTab (static HTML hardcodes Home as active)
+  document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
+  const activeEl = document.getElementById('tab-' + activeTab);
+  if (activeEl) activeEl.classList.add('active');
+  renderSummary();
+  let html = '';
+  if (activeTab === 'home') html = renderHome();
+  else if (activeTab === 'hops') html = renderHops();
+  else if (activeTab === 'schedule') html = renderSchedule();
+  else if (activeTab === 'calendar') html = renderCalendar();
+  else if (activeTab === 'info') html = renderInfo();
+  else html = renderPrint();
+  document.getElementById('view').innerHTML = html;
+  notifyHeight();
+  // Re-apply translation if active
+  if (_translateLang) setTimeout(translateDOM, 50);
+}
+
+// Tell Google Sites (or any parent iframe) how tall we are so it resizes
+let _notifyTimer = null;
+function notifyHeight() {
+  if (_notifyTimer) clearTimeout(_notifyTimer);
+  _notifyTimer = setTimeout(() => {
+    try {
+      const h = document.body.scrollHeight;
+      window.parent.postMessage({ type: 'resize', height: h }, '*');
+      window.parent.postMessage(JSON.stringify({ id: 'iFrameResizer', type: 'size', height: h }), '*');
+    } catch(e) {}
+  }, 150);
+}
+
+// Re-notify on images loading (graphics can expand the page height)
+document.addEventListener('DOMContentLoaded', () => {
+  document.addEventListener('load', e => {
+    if (e.target.tagName === 'IMG') notifyHeight();
+  }, true);
+  // Also poll briefly after first render to catch late-loading content
+  setTimeout(notifyHeight, 500);
+  setTimeout(notifyHeight, 1500);
+});
+
+
+
+// ═══════════════════════════════════════════════════════════════
+// SCHEDULE COMPUTATION FROM HOP_MASTER RULES
+// ═══════════════════════════════════════════════════════════════
+
+// HOP_SCHEDULE stores rules loaded from sheet: { hopName: { rule, timeET, active } }
+let HOP_SCHEDULE = {};
+
+// Parse a schedule rule string into a structured object
+function parseScheduleRule(raw) {
+  if (!raw) return null;
+  const s = raw.trim();
+  // variable (see EVENTS tab) — multiple changing dates per month, driven by EVENTS
+  if (/^variable\b/i.test(s)) return { type: 'variable' };
+  // (see EVENTS tab) alone — one-time occurrence, date managed in EVENTS
+  if (/see EVENTS tab/i.test(s)) return { type: 'annual' };
+  // daily — every day in the month (use startDate/endDate on HOP_MASTER to bound it)
+  if (/^daily$/i.test(s)) return { type: 'daily' };
+  const DAY_IDX = { sunday:0, monday:1, tuesday:2, wednesday:3, thursday:4, friday:5, saturday:6 };
+  const ORD = { '1st':1, 'first':1, '2nd':2, 'second':2, '3rd':3, 'third':3, '4th':4, 'fourth':4 };
+
+  // every other day | anchor YYYY-MM-DD — alternates every 2 days from anchor
+  const eodMatch = s.match(/^every other day\s*\|\s*anchor (.+)/i);
+  if (eodMatch) {
+    const anchorRaw = eodMatch[1].trim();
+    const anchor = parseFlexDate(anchorRaw) || new Date(anchorRaw + 'T12:00:00');
+    return { type: 'everyOtherDay', anchor };
+  }
+  // every other DAY | anchor YYYY-MM-DD  or  M/D/YYYY
+  const eoMatch = s.match(/every other (\w+)\s*\|\s*anchor (.+)/i);
+  if (eoMatch) {
+    const dayIdx = DAY_IDX[eoMatch[1].toLowerCase()];
+    const anchorRaw = eoMatch[2].trim();
+    let anchor;
+    const isoA = anchorRaw.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+    const usA  = anchorRaw.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+    const dotA = anchorRaw.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})$/);
+    if (isoA) {
+      anchor = new Date(parseInt(isoA[1]), parseInt(isoA[2]) - 1, parseInt(isoA[3]), 12, 0, 0);
+    } else if (usA) {
+      anchor = new Date(parseInt(usA[3]), parseInt(usA[1]) - 1, parseInt(usA[2]), 12, 0, 0);
+    } else if (dotA) {
+      anchor = new Date(parseInt(dotA[3]), parseInt(dotA[1]) - 1, parseInt(dotA[2]), 12, 0, 0);
+    } else {
+      anchor = new Date(anchorRaw + 'T12:00:00');
+    }
+    return { type: 'everyOther', dayIdx, anchor };
+  }
+  // every DAY
+  const evMatch = s.match(/^every (\w+)$/i);
+  if (evMatch) {
+    const d = evMatch[1].toLowerCase();
+    const dayIdx = DAY_IDX[d];
+    if (dayIdx !== undefined) return { type: 'everyWeek', dayIdx };
+  }
+  // 2nd and 4th DAY
+  const dualMatch = s.match(/^(\w+) and (\w+) (\w+)$/i);
+  if (dualMatch) {
+    const ord1 = ORD[dualMatch[1].toLowerCase()];
+    const ord2 = ORD[dualMatch[2].toLowerCase()];
+    const dayIdx = DAY_IDX[dualMatch[3].toLowerCase()];
+    if (ord1 && ord2 && dayIdx !== undefined) return { type: 'nthAndMth', ords: [ord1, ord2], dayIdx };
+  }
+  // last Saturday / last day
+  const lastMatch = s.match(/^last (\w+)$/i);
+  if (lastMatch) {
+    const d = lastMatch[1].toLowerCase();
+    if (d === 'day') return { type: 'lastDay' };
+    const dayIdx = DAY_IDX[d];
+    if (dayIdx !== undefined) return { type: 'lastWeekday', dayIdx };
+  }
+  // fixed 20
+  const fixedMatch = s.match(/^fixed (\d+)$/i);
+  if (fixedMatch) return { type: 'fixed', date: parseInt(fixedMatch[1]) };
+  // 1st Tuesday / 3rd Friday etc.
+  const nthMatch = s.match(/^(\w+) (\w+)$/i);
+  if (nthMatch) {
+    const ord = ORD[nthMatch[1].toLowerCase()];
+    const dayIdx = DAY_IDX[nthMatch[2].toLowerCase()];
+    if (ord && dayIdx !== undefined) return { type: 'nth', ord, dayIdx };
+  }
+  // annual M/D or annual Month D (e.g., "annual 5/5", "annual May 5", "annual 12/25")
+  const MONTH_IDX = { january:1,february:2,march:3,april:4,may:5,june:6,july:7,august:8,september:9,october:10,november:11,december:12,
+    jan:1,feb:2,mar:3,apr:4,jun:6,jul:7,aug:8,sep:9,oct:10,nov:11,dec:12 };
+  const annNumMatch = s.match(/^annual (\d{1,2})\/(\d{1,2})$/i);
+  if (annNumMatch) return { type: 'annual', month: parseInt(annNumMatch[1]), date: parseInt(annNumMatch[2]) };
+  const annNameMatch = s.match(/^annual (\w+) (\d{1,2})$/i);
+  if (annNameMatch) {
+    const m = MONTH_IDX[annNameMatch[1].toLowerCase()];
+    if (m) return { type: 'annual', month: m, date: parseInt(annNameMatch[2]) };
+  }
+  // quarterly M/D or quarterly Month D (e.g., "quarterly 5/2", "quarterly May 2")
+  const qtrNumMatch = s.match(/^quarterly (\d{1,2})\/(\d{1,2})$/i);
+  if (qtrNumMatch) return { type: 'quarterly', month: parseInt(qtrNumMatch[1]), date: parseInt(qtrNumMatch[2]) };
+  const qtrNameMatch = s.match(/^quarterly (\w+) (\d{1,2})$/i);
+  if (qtrNameMatch) {
+    const m = MONTH_IDX[qtrNameMatch[1].toLowerCase()];
+    if (m) return { type: 'quarterly', month: m, date: parseInt(qtrNameMatch[2]) };
+  }
+  return null;
+}
+
+// Compute all dates for a given rule in year/month (month is 1-indexed)
+function computeDatesForRule(rule, year, month) {
+  if (!rule) return [];
+  if (rule.type === 'variable') return []; // EVENTS tab drives dates for variable hops
+  if (rule.type === 'daily') {
+    // Every day in the month — startDate/endDate on HOP_MASTER bounds the range
+    const daysInMonth = new Date(year, month, 0).getDate();
+    return Array.from({ length: daysInMonth }, (_, i) => i + 1);
+  }
+  const daysInMonth = new Date(year, month, 0).getDate();
+  const dates = [];
+  if (rule.type === 'everyWeek') {
+    for (let d = 1; d <= daysInMonth; d++)
+      if (new Date(year, month - 1, d).getDay() === rule.dayIdx) dates.push(d);
+  } else if (rule.type === 'everyOtherDay') {
+    for (let d = 1; d <= daysInMonth; d++) {
+      const date = new Date(year, month - 1, d, 12, 0, 0);
+      const diffDays = Math.round((date - rule.anchor) / 86400000);
+      if (diffDays >= 0 && diffDays % 2 === 0) dates.push(d);
+    }
+  } else if (rule.type === 'everyOther') {
+    for (let d = 1; d <= daysInMonth; d++) {
+      const date = new Date(year, month - 1, d, 12, 0, 0); // noon — must match anchor's T12:00 to avoid DST skew
+      if (date.getDay() !== rule.dayIdx) continue;
+      const diffDays = Math.round((date - rule.anchor) / 86400000);
+      if (Math.abs(diffDays) % 14 === 0) dates.push(d);
+    }
+  } else if (rule.type === 'nth') {
+    let count = 0;
+    for (let d = 1; d <= daysInMonth; d++) {
+      if (new Date(year, month - 1, d).getDay() === rule.dayIdx) {
+        count++;
+        if (count === rule.ord) { dates.push(d); break; }
+      }
+    }
+  } else if (rule.type === 'nthAndMth') {
+    let count = 0;
+    for (let d = 1; d <= daysInMonth; d++) {
+      if (new Date(year, month - 1, d).getDay() === rule.dayIdx) {
+        count++;
+        if (rule.ords.includes(count)) dates.push(d);
+      }
+    }
+  } else if (rule.type === 'lastWeekday') {
+    for (let d = daysInMonth; d >= 1; d--) {
+      if (new Date(year, month - 1, d).getDay() === rule.dayIdx) { dates.push(d); break; }
+    }
+  } else if (rule.type === 'lastDay') {
+    dates.push(daysInMonth);
+  } else if (rule.type === 'fixed') {
+    if (rule.date <= daysInMonth) dates.push(rule.date);
+  } else if (rule.type === 'annual') {
+    // Only generate a date if this is the matching month
+    if (month === rule.month && rule.date <= daysInMonth) dates.push(rule.date);
+  } else if (rule.type === 'quarterly') {
+    // Generate date every 3 months starting from rule.month
+    const quarterlyMonths = [0, 3, 6, 9].map(o => ((rule.month - 1 + o) % 12) + 1);
+    if (quarterlyMonths.includes(month) && rule.date <= daysInMonth) dates.push(rule.date);
+  }
+  return dates;
+}
+
+// Parse a date string in ISO (YYYY-MM-DD) or US (M/D/YYYY or M.D.YYYY) format → Date object or null
+function parseFlexDate(str) {
+  if (!str) return null;
+  const iso = str.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (iso) return new Date(parseInt(iso[1]), parseInt(iso[2]) - 1, parseInt(iso[3]), 12, 0, 0);
+  const us = str.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (us) return new Date(parseInt(us[3]), parseInt(us[1]) - 1, parseInt(us[2]), 12, 0, 0);
+  const dot = str.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})$/);
+  if (dot) return new Date(parseInt(dot[3]), parseInt(dot[1]) - 1, parseInt(dot[2]), 12, 0, 0);
+  // M-D-YYYY or MM-DD-YYYY (US format with dashes)
+  const usDash = str.match(/^(\d{1,2})-(\d{1,2})-(\d{4})$/);
+  if (usDash) return new Date(parseInt(usDash[3]), parseInt(usDash[1]) - 1, parseInt(usDash[2]), 12, 0, 0);
+  return null;
+}
+
+// Build computed hop dates from HOP_SCHEDULE rules for a month
+function computeSchedule(year, month) {
+  const result = [];
+  for (const [name, sched] of Object.entries(HOP_SCHEDULE)) {
+    if (!sched.active || !sched.rule) continue;
+    let dates = computeDatesForRule(sched.rule, year, month);
+    // Filter by START_DATE — exclude dates before it
+    if (sched.startDate) {
+      dates = dates.filter(day => new Date(year, month - 1, day, 12, 0, 0) >= sched.startDate);
+    }
+    // Filter by END_DATE — exclude dates after it
+    if (sched.endDate) {
+      dates = dates.filter(day => new Date(year, month - 1, day, 12, 0, 0) <= sched.endDate);
+    }
+    const et = sched.timeET ? parseSheetTime(sched.timeET) : null;
+    dates.forEach(day => result.push({ day, name, et, sub: null }));
+  }
+  return result;
+}
+
+// ═══════════════════════════════════════════════════════════════
+// SHEET LOADING — HOP_MASTER + EVENTS
+// ═══════════════════════════════════════════════════════════════
+const DRIVE_FOLDER_ID = '1RJtpAURLqGnsZKk9HPXU6toVW1Skb7U9';
+let masterLoaded = false;
+let scheduleLoaded = false;
+
+async function loadHopMaster() {
+  try {
+    const url = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/gviz/tq?tqx=out:json&headers=1&sheet=HOP_MASTER`;
+    const resp = await fetch(url);
+    if (!resp.ok) return;
+    const rows = parseSheetJSON(await resp.text());
+    if (rows.length < 2) return;
+
+    const header = rows[0].map(h => h.toUpperCase().trim());
+    const nameCol     = header.findIndex(h => h.includes('HOP') || h.includes('NAME'));
+    const descCol     = header.findIndex(h => h.includes('DESC'));
+    const dmCol       = header.findIndex(h => h.includes('DM') || h.includes('CONTACT'));
+    const tasksCol    = header.findIndex(h => h.includes('TASK'));
+    const fileIdCol   = header.findIndex(h => h.includes('FILE ID') || h.includes('FILEID'));
+    const graphicCol  = header.findIndex(h => h.includes('GRAPHIC') || h.includes('FILENAME') || (h.includes('FILE') && h.includes('NAME') && !h.includes('HOP')));
+    const scheduleCol = header.findIndex(h => h.includes('SCHEDULE'));
+    const timeCol     = header.findIndex(h => h.includes('TIME'));
+    const activeCol   = header.findIndex(h => h.includes('ACTIVE'));
+    const startCol    = header.findIndex(h => h === 'START' || h === 'START_DATE' || h === 'START DATE' || h === 'STARTDATE');
+    const endCol      = header.findIndex(h => h === 'END' || h === 'END_DATE' || h === 'END DATE' || h === 'ENDDATE');
+
+    if (nameCol === -1) return;
+
+    // Build into temp arrays first — only replace live data when fully parsed
+    // This prevents a blank flash if render() is called mid-load
+    const newHops = [], newInfo = {}, newTasks = {}, newSchedule = {};
+
+    // Known hop names that start with # — normalize if sheet omits the #
+    const HASH_HOPS = ['ForTheLoveOfLawnFawnDies'];
+
+    for (let i = 1; i < rows.length; i++) {
+      const row = rows[i];
+      let name = (row[nameCol] || '').trim();
+      if (!name) continue;
+      // Re-add # prefix if the sheet accidentally stripped it
+      if (HASH_HOPS.some(h => name === h || name === '#' + h)) {
+        name = '#' + name.replace(/^#/, '');
+      }
+
+      const active = activeCol >= 0 ? (row[activeCol] || '').trim().toUpperCase() !== 'NO' : true;
+      if (!active) continue; // Completely exclude inactive hops from the app
+      newHops.push(name);
+
+      const desc     = descCol >= 0     ? (row[descCol] || '').trim()     : '';
+      const dm       = dmCol >= 0       ? (row[dmCol] || '').trim()       : '';
+      const fileId   = fileIdCol >= 0   ? (row[fileIdCol] || '').trim()   : '';
+      const graphic  = fileId; // Drive file ID — getHopGraphicUrl uses thumbnail endpoint
+      const timeET   = timeCol >= 0     ? (row[timeCol] || '').trim()     : '';
+      const schedRaw = scheduleCol >= 0 ? (row[scheduleCol] || '').trim() : '';
+
+      newInfo[name] = { desc, dm, graphic };
+
+      if (tasksCol >= 0) {
+        const tasks = (row[tasksCol] || '').trim();
+        if (tasks === '[]') {
+          newTasks[name] = [];
+        } else if (tasks) {
+          const parsed = tasks.replace(/[\[\]]/g,'').split(',')
+            .map(n => parseInt(n.trim())).filter(n => !isNaN(n));
+          if (parsed.length > 0) newTasks[name] = parsed;
+        }
+      }
+
+      const rule = parseScheduleRule(schedRaw);
+      // Parse optional START_DATE and END_DATE (ISO or US format)
+      const startRaw = startCol >= 0 ? (row[startCol] || '').trim() : '';
+      const endRaw   = endCol >= 0   ? (row[endCol] || '').trim()   : '';
+      const startDate = parseFlexDate(startRaw);
+      const endDate   = parseFlexDate(endRaw);
+      if (rule || timeET) newSchedule[name] = { rule, timeET, active, startDate, endDate };
+    }
+
+    // Atomically swap globals — prevents blank flash during refresh
+    ALL_HOPS = newHops;
+    HOP_INFO = newInfo;
+    HOP_TASKS = newTasks;
+    HOP_SCHEDULE = newSchedule;
+    masterLoaded = true;
+    scheduleLoaded = true;
+    render();
+  } catch(e) {
+    console.log('HOP_MASTER load error:', e.message);
+  }
+}
+
+// EVENTS tab — one-time hops, National Holidays, cancellations
+let EVENTS_CACHE = {}; // keyed "YYYY-M" → [{ day, name, et, sub }]
+let EVENTS_SKIP_CACHE = {}; // keyed "YYYY-M" → Set of "day|name" (Repeat = skip rows)
+
+async function loadEvents(year, month) {
+  const cacheKey = `${year}-${month}`;
+  try {
+    const url = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/gviz/tq?tqx=out:json&headers=1&sheet=EVENTS`;
+    const resp = await fetch(url);
+    if (!resp.ok) return;
+    const rows = parseSheetJSON(await resp.text());
+    if (rows.length < 2) return;
+
+    const header = rows[0].map(h => h.toUpperCase().trim());
+    const dateCol   = header.findIndex(h => h.includes('DATE'));
+    const nameCol   = header.findIndex(h => h.includes('HOP') || h.includes('NAME'));
+    const timeCol   = header.findIndex(h => h.includes('TIME'));
+    const subCol    = header.findIndex(h => h.includes('SUB'));
+    const repeatCol = header.findIndex(h => h.includes('REPEAT'));
+    const activeCol = header.findIndex(h => h.includes('ACTIVE'));
+
+    if (dateCol === -1 || nameCol === -1) return;
+
+    const events = [];
+    const skips = new Set();
+    for (let i = 1; i < rows.length; i++) {
+      const row = rows[i];
+      const dateStr = (row[dateCol] || '').trim();
+      if (!dateStr) continue;
+      // Handle multiple date formats from Google Sheets CSV:
+      //   YYYY-MM-DD  (ISO),  M/D/YYYY or MM/DD/YYYY  (US locale),  M.D.YYYY (dot locale)
+      let eYear, eMonth, eDay;
+      const isoMatch = dateStr.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+      const usMatch  = dateStr.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+      const dotMatch = dateStr.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})$/);
+      if (isoMatch) {
+        eYear = parseInt(isoMatch[1]); eMonth = parseInt(isoMatch[2]); eDay = parseInt(isoMatch[3]);
+      } else if (usMatch) {
+        eMonth = parseInt(usMatch[1]); eDay = parseInt(usMatch[2]); eYear = parseInt(usMatch[3]);
+      } else if (dotMatch) {
+        eMonth = parseInt(dotMatch[1]); eDay = parseInt(dotMatch[2]); eYear = parseInt(dotMatch[3]);
+      } else { continue; }
+
+      const repeat = repeatCol >= 0 ? (row[repeatCol] || '').trim().toLowerCase() : '';
+      const isAnnual = repeat === 'annual';
+
+      // For annual rows: match on month only (ignore year in the sheet — recurs every year)
+      // For one-time rows: match on exact year and month
+      if (isAnnual) {
+        if (eMonth !== month) continue;
+      } else {
+        if (eYear !== year || eMonth !== month) continue;
+      }
+
+      const active = activeCol >= 0 ? (row[activeCol] || '').trim().toUpperCase() !== 'NO' : true;
+      if (!active) continue;
+
+      const rawName = (row[nameCol] || '').trim();
+      if (!rawName) continue;
+
+      const matched = ALL_HOPS.find(h => h.toLowerCase() === rawName.toLowerCase());
+      let finalName = matched || rawName;
+      let finalSub = subCol >= 0 ? (row[subCol] || '').trim() || null : null;
+
+      // Repeat = skip → remove this one occurrence of a rule-based hop
+      if (repeat === 'skip') { skips.add(`${eDay}|${finalName}`); continue; }
+
+      // National Holiday handling
+      if (!matched && rawName.toUpperCase().startsWith('NATIONAL')) {
+        finalName = 'National Holiday';
+        if (!finalSub) {
+          finalSub = rawName.replace(/^NATIONAL\s+HOLIDAY\s*/i,'').replace(/^NATIONAL\s*/i,'').trim();
+        }
+        if (finalSub) finalSub = finalSub.toLowerCase().replace(/\b\w/g, c => c.toUpperCase());
+      }
+
+      const timeRaw = timeCol >= 0 ? (row[timeCol] || '').trim() : '';
+      const et = timeRaw ? parseSheetTime(timeRaw)
+        : (HOP_SCHEDULE[finalName] ? parseSheetTime(HOP_SCHEDULE[finalName].timeET) : null);
+
+      events.push({ day: eDay, name: finalName, et, sub: finalSub });
+    }
+
+    EVENTS_CACHE[cacheKey] = events;
+    EVENTS_SKIP_CACHE[cacheKey] = skips;
+    render();
+  } catch(e) {
+    console.log('EVENTS load error:', e.message);
+    EVENTS_CACHE[cacheKey] = EVENTS_CACHE[cacheKey] || [];
+  }
+}
+
+// THEMES tab — per-occurrence themes for scheduled hops
+let THEMES_CACHE = {}; // keyed "YYYY-M" → { "day|hopName": "theme text" }
+
+async function loadThemes(year, month) {
+  const cacheKey = `${year}-${month}`;
+  try {
+    const url = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/gviz/tq?tqx=out:json&headers=1&sheet=THEMES`;
+    const resp = await fetch(url);
+    if (!resp.ok) { THEMES_CACHE[cacheKey] = THEMES_CACHE[cacheKey] || {}; return; }
+    const rows = parseSheetJSON(await resp.text());
+    if (rows.length < 2) { THEMES_CACHE[cacheKey] = {}; return; }
+
+    const header = rows[0].map(h => h.toUpperCase().trim());
+    const nameCol   = header.findIndex(h => h.includes('HOP') || h.includes('NAME'));
+    const dateCol   = header.findIndex(h => h.includes('DATE') && !h.includes('END'));
+    const themeCol  = header.findIndex(h => h.includes('THEME'));
+    const endDateCol = header.findIndex(h => h.includes('END'));
+    if (nameCol === -1 || dateCol === -1 || themeCol === -1) { THEMES_CACHE[cacheKey] = {}; return; }
+
+    const themes = {};
+    for (let i = 1; i < rows.length; i++) {
+      const row = rows[i];
+      const dateStr = (row[dateCol] || '').trim();
+      if (!dateStr) continue;
+      const startDate = parseFlexDate(dateStr);
+      if (!startDate) continue;
+
+      // End Date optional — if present, expand theme to all days in that range
+      const endDateRaw = endDateCol >= 0 ? (row[endDateCol] || '').trim() : '';
+      const endDate = endDateRaw ? parseFlexDate(endDateRaw) : startDate;
+      if (!endDate) continue;
+
+      const rawName = (row[nameCol] || '').trim();
+      const theme = (row[themeCol] || '').trim();
+      if (!rawName || !theme) continue;
+
+      const matched = ALL_HOPS.find(h => h.toLowerCase() === rawName.toLowerCase());
+      const finalName = matched || rawName;
+
+      // Expand date range — only cache days that fall within requested year/month
+      const cursor = new Date(startDate);
+      while (cursor <= endDate) {
+        if (cursor.getFullYear() === year && cursor.getMonth() + 1 === month) {
+          themes[`${cursor.getDate()}|${finalName}`] = theme;
+        }
+        cursor.setDate(cursor.getDate() + 1);
+      }
+    }
+
+    THEMES_CACHE[cacheKey] = themes;
+    render();
+  } catch(e) {
+    console.log('THEMES load error:', e.message);
+    THEMES_CACHE[cacheKey] = THEMES_CACHE[cacheKey] || {};
+  }
+}
+
+// Manual refresh — reloads HOP_MASTER and EVENTS for current month
+async function refreshData() {
+  const btn = document.getElementById('refresh-btn');
+  if (btn) { btn.style.opacity = '0.4'; btn.style.pointerEvents = 'none'; }
+  masterLoaded = false;
+  scheduleLoaded = false;
+  const _nm = vMonth === 11 ? 0 : vMonth + 1;
+  const _ny = vMonth === 11 ? vYear + 1 : vYear;
+  delete EVENTS_CACHE[`${vYear}-${vMonth + 1}`];
+  delete THEMES_CACHE[`${vYear}-${vMonth + 1}`];
+  delete EVENTS_CACHE[`${_ny}-${_nm + 1}`];
+  delete THEMES_CACHE[`${_ny}-${_nm + 1}`];
+  await loadHopMaster();
+  await loadTaskOverrides();
+  await loadEvents(vYear, vMonth + 1);
+  await loadThemes(vYear, vMonth + 1);
+  loadEvents(_ny, _nm + 1);
+  loadThemes(_ny, _nm + 1);
+  if (btn) { btn.style.opacity = ''; btn.style.pointerEvents = ''; }
+}
+
+function parseSheetCSV(csv) {
+  // Proper CSV parser: handles quoted cells containing commas, newlines, and escaped quotes.
+  // Must scan character-by-character across the full text — NOT split on \n first,
+  // because Google Sheets wraps multi-line cell content in quotes with embedded \n.
+  const rows = [];
+  let row = [], cell = '', inQuote = false;
+  for (let i = 0; i < csv.length; i++) {
+    const ch = csv[i];
+    const next = csv[i + 1];
+    if (inQuote) {
+      if (ch === '"' && next === '"') { cell += '"'; i++; }       // escaped quote ""
+      else if (ch === '"') { inQuote = false; }                   // closing quote
+      else { cell += ch; }                                        // content inside quotes (may be \n)
+    } else {
+      if (ch === '"') { inQuote = true; }                         // opening quote
+      else if (ch === ',') { row.push(cell.trim()); cell = ''; }  // field separator
+      else if (ch === '\n') {                                      // row separator
+        row.push(cell.trim());
+        if (row.some(c => c !== '')) rows.push(row);              // skip fully blank rows
+        row = []; cell = '';
+      } else if (ch === '\r') { /* skip CR */ }
+      else { cell += ch; }
+    }
+  }
+  // flush last row
+  row.push(cell.trim());
+  if (row.some(c => c !== '')) rows.push(row);
+  return rows;
+}
+
+// Parse gviz JSON response into the same row/column array format as parseSheetCSV.
+// gviz JSON is more reliable than CSV — no quoting/escaping issues with cell content.
+// Response format: /*O_o*/\ngoogle.visualization.Query.setResponse({...});
+function parseSheetJSON(text) {
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  if (start === -1 || end === -1) return [];
+  try {
+    const data = JSON.parse(text.substring(start, end + 1));
+    if (data.status === 'error' || !data.table) return [];
+    const table = data.table;
+    // Header row comes from cols labels
+    const headerRow = table.cols.map(col => (col.label || '').trim());
+    // Data rows come from rows array (header is NOT included in rows)
+    const dataRows = (table.rows || []).map(row =>
+      table.cols.map((col, i) => {
+        const cell = row.c ? row.c[i] : null;
+        if (!cell || cell.v === null || cell.v === undefined) return '';
+        // Date columns: use formatted value (f) which is human-readable (e.g. "7/31/2026")
+        // Raw value (v) is gviz date format "Date(2026,6,31)" which we can't use directly
+        if (col.type === 'date' && cell.f) return String(cell.f).trim();
+        return String(cell.v).trim();
+      })
+    );
+    return [headerRow, ...dataRows];
+  } catch(e) {
+    console.log('parseSheetJSON error:', e.message);
+    return [];
+  }
+}
+
+function parseSheetTime(raw) {
+  if (!raw) return null;
+  const s = raw.replace(/[()]/g,'').trim().toUpperCase();
+  if (!s || s.includes('ANYTIME')) return null;
+  const first = s.split('/')[0].trim();
+  const m = first.match(/(\d{1,2})(?::(\d{2}))?([AP])/);
+  if (!m) return null;
+  return { h: parseInt(m[1]), m: parseInt(m[2] || '0'), p: m[3] };
+}
+
+// Returns graphic URL for a hop if available
+function getHopGraphicUrl(name) {
+  const info = HOP_INFO[name];
+  if (!info || !info.graphic) return null;
+  const g = info.graphic.trim();
+  // If it looks like a full URL, use it directly
+  if (g.startsWith('http')) return g;
+  // If it looks like a Drive file ID (long alphanumeric string, no extension)
+  if (g.length > 20 && !g.includes('.')) {
+    // Use thumbnail endpoint — more reliable than uc?export=view for public files
+    // sz=s800 requests up to 800px wide (Drive scales proportionally)
+    return `https://drive.google.com/thumbnail?id=${g}&sz=s800`;
+  }
+  // Otherwise treat as filename in the shared folder
+  // Note: Google Drive doesn't support fetch-by-filename directly
+  // So store file IDs in column E for best results
+  return null;
+}
+
+// Returns a fallback Drive URL to try if the primary fails
+function getHopGraphicFallbackUrl(name) {
+  const info = HOP_INFO[name];
+  if (!info || !info.graphic) return null;
+  const g = info.graphic.trim();
+  if (g.length > 20 && !g.includes('.') && !g.startsWith('http')) {
+    return `https://lh3.googleusercontent.com/d/${g}`;
+  }
+  return null;
+}
+
+// ═══════════════════════════════════════════════════════════════
+// GOOGLE DRIVE SYNC
+// Saves/loads all user data to a file in the user's Google Drive
+// appdata folder (private — only this app can see it)
+// ═══════════════════════════════════════════════════════════════
+const DRIVE_CLIENT_ID = '707073899745-dq0v6glolvra3dmhti9umt25476t6kgr.apps.googleusercontent.com';
+const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.appdata';
+const DRIVE_FILE_NAME = 'hop-planner-data.json';
+
+let driveAccessToken = null;
+let driveFileId = null;
+let driveSyncing = false;
+
+function dismissSafariWarning() {
+  const w = document.getElementById('safari-warning');
+  if (w) w.style.display = 'none';
+  if (HAS_STORAGE) localStorage.setItem('safari_warning_dismissed', '1');
+}
+
+function dismissDriveReminder(connect) {
+  const el = document.getElementById('drive-reminder-overlay');
+  if (el) el.style.display = 'none';
+  if (connect) driveSignIn();
+}
+
+function showReconnectNeeded() {
+  // Token expired — clear from memory but keep localStorage so email hint is preserved
+  driveAccessToken = null;
+  updateDriveBar();
+}
+
+function updateDriveBar() {
+  const bar = document.getElementById('drive-bar');
+  const status = document.getElementById('drive-status');
+  const btn = document.getElementById('drive-btn');
+  if (!bar || !status || !btn) return;
+  if (driveAccessToken) {
+    bar.className = 'drive-bar connected';
+    status.innerHTML = '✓ Google Drive connected <span class="drive-sync-indicator" id="sync-indicator"></span>';
+    btn.textContent = 'Disconnect';
+    btn.className = 'drive-btn disconnect';
+    btn.onclick = driveSignOut;
+  } else if (localStorage.getItem('drive_token')) {
+    // Had a token before but it expired — show reconnect prompt
+    bar.className = 'drive-bar disconnected';
+    status.innerHTML = '⚠️ Drive session expired — <strong>tap to reconnect</strong>';
+    btn.textContent = 'Reconnect';
+    btn.className = 'drive-btn connect';
+    btn.onclick = driveSignIn;
+  } else {
+    bar.className = 'drive-bar disconnected';
+    status.textContent = 'Connect Google Drive to save your data across all devices';
+    btn.textContent = 'Connect';
+    btn.className = 'drive-btn connect';
+    btn.onclick = driveSignIn;
+  }
+}
+
+function setSyncIndicator(text) {
+  const el = document.getElementById('sync-indicator');
+  if (el) el.textContent = text;
+}
+
+function driveSignIn() {
+  const client = google.accounts.oauth2.initTokenClient({
+    client_id: DRIVE_CLIENT_ID,
+    scope: DRIVE_SCOPE,
+    callback: async (response) => {
+      if (response.error) {
+        console.log('Drive auth error:', response.error);
+        return;
+      }
+      driveAccessToken = response.access_token;
+      const newExpiry = Date.now() + (response.expires_in * 1000);
+      localStorage.setItem('drive_token', driveAccessToken);
+      localStorage.setItem('drive_token_expiry', String(newExpiry));
+      // Fetch and store user email for hint-based silent refresh
+      // (stays on device in localStorage only — never sent anywhere else)
+      fetch('https://www.googleapis.com/oauth2/v1/userinfo?alt=json', {
+        headers: { Authorization: `Bearer ${driveAccessToken}` }
+      }).then(r => r.json()).then(info => {
+        if (info.email) localStorage.setItem('drive_user_email', info.email);
+      }).catch(() => {});
+      scheduleDriveRefresh(newExpiry);
+      updateDriveBar();
+      await driveLoad();
+    },
+  });
+  client.requestAccessToken();
+}
+
+function driveSignOut() {
+  driveAccessToken = null;
+  driveFileId = null;
+  if (_driveRefreshTimer) { clearTimeout(_driveRefreshTimer); _driveRefreshTimer = null; }
+  localStorage.removeItem('drive_token');
+  localStorage.removeItem('drive_token_expiry');
+  localStorage.removeItem('drive_file_id');
+  localStorage.removeItem('drive_user_email');
+  updateDriveBar();
+}
+
+// Ensure Drive token is present — returns true if we have one
+// Actual expiry is caught by 401 responses from the API
+async function ensureDriveToken() {
+  return !!driveAccessToken;
+}
+
+async function driveSave() {
+  if (!driveAccessToken || driveSyncing) return;
+  // Ensure token is still valid before saving
+  const tokenOk = await ensureDriveToken();
+  if (!tokenOk) { setSyncIndicator('· reconnect needed'); return; }
+  driveSyncing = true;
+  setSyncIndicator('· saving...');
+  try {
+    const data = JSON.stringify({
+      joined, tasksDone, notes, userTZ, vYear, vMonth,
+      savedAt: new Date().toISOString()
+    });
+    // Find or create the file
+    if (!driveFileId) {
+      driveFileId = localStorage.getItem('drive_file_id');
+    }
+    if (!driveFileId) {
+      // Search for existing file
+      const searchResp = await fetch(
+        `https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=name='${DRIVE_FILE_NAME}'&fields=files(id)`,
+        { headers: { Authorization: `Bearer ${driveAccessToken}` } }
+      );
+      if (searchResp.status === 401) { showReconnectNeeded(); driveSyncing = false; return; }
+      const searchData = await searchResp.json();
+      if (searchData.files && searchData.files.length > 0) {
+        driveFileId = searchData.files[0].id;
+      }
+    }
+    if (driveFileId) {
+      // Update existing file
+      const saveResp = await fetch(`https://www.googleapis.com/upload/drive/v3/files/${driveFileId}?uploadType=media`, {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${driveAccessToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: data
+      });
+      if (saveResp.status === 401) { showReconnectNeeded(); driveSyncing = false; return; }
+    } else {
+      // Create new file
+      const createResp = await fetch(
+        'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id',
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${driveAccessToken}`,
+            'Content-Type': 'multipart/related; boundary=boundary'
+          },
+          body: `--boundary\r\nContent-Type: application/json\r\n\r\n${JSON.stringify({
+            name: DRIVE_FILE_NAME,
+            parents: ['appDataFolder']
+          })}\r\n--boundary\r\nContent-Type: application/json\r\n\r\n${data}\r\n--boundary--`
+        }
+      );
+      if (createResp.status === 401) { showReconnectNeeded(); driveSyncing = false; return; }
+      const createData = await createResp.json();
+      driveFileId = createData.id;
+      localStorage.setItem('drive_file_id', driveFileId);
+    }
+    setSyncIndicator('· saved ✓');
+    setTimeout(() => setSyncIndicator(''), 2000);
+  } catch(e) {
+    setSyncIndicator('· sync error');
+    console.log('Drive save error:', e);
+  }
+  driveSyncing = false;
+}
+
+async function driveLoad() {
+  if (!driveAccessToken) return false;
+  // Ensure token is still valid before loading
+  const tokenOk = await ensureDriveToken();
+  if (!tokenOk) { setSyncIndicator('· reconnect needed'); return false; }
+  setSyncIndicator('· loading...');
+  try {
+    // Search for file
+    const searchResp = await fetch(
+      `https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=name='${DRIVE_FILE_NAME}'&fields=files(id)`,
+      { headers: { Authorization: `Bearer ${driveAccessToken}` } }
+    );
+    if (searchResp.status === 401) { showReconnectNeeded(); return false; }
+    const searchData = await searchResp.json();
+    if (!searchData.files || searchData.files.length === 0) {
+      // No file yet — save current state to Drive
+      setSyncIndicator('');
+      await driveSave();
+      return false;
+    }
+    driveFileId = searchData.files[0].id;
+    localStorage.setItem('drive_file_id', driveFileId);
+    // Download file
+    const fileResp = await fetch(
+      `https://www.googleapis.com/drive/v3/files/${driveFileId}?alt=media`,
+      { headers: { Authorization: `Bearer ${driveAccessToken}` } }
+    );
+    if (fileResp.status === 401) { showReconnectNeeded(); return false; }
+    const data = await fileResp.json();
+    // Load data into app state
+    if (data.joined) joined = data.joined;
+    if (data.tasksDone) tasksDone = data.tasksDone;
+    if (data.notes) notes = data.notes;
+    if (data.userTZ !== undefined) userTZ = data.userTZ;
+    // Also save to localStorage as backup
+    saveState();
+    setSyncIndicator('· loaded ✓');
+    setTimeout(() => setSyncIndicator(''), 2000);
+    render();
+    return true;
+  } catch(e) {
+    setSyncIndicator('· load error');
+    console.log('Drive load error:', e);
+    return false;
+  }
+}
+
+// Check if we have a saved token and restore it
+function checkSavedDriveToken() {
+  if (!HAS_STORAGE) return;
+  const token = localStorage.getItem('drive_token');
+  if (!token) return;
+  const expiry = parseInt(localStorage.getItem('drive_token_expiry') || '0');
+  if (Date.now() < expiry) {
+    // Token still valid — restore it
+    driveAccessToken = token;
+    driveFileId = localStorage.getItem('drive_file_id') || null;
+    updateDriveBar();
+    scheduleDriveRefresh(expiry);
+    driveLoad();
+  } else {
+    // Token expired — show reconnect prompt (but don't auto-popup)
+    updateDriveBar();
+  }
+}
+
+// Schedule a single token refresh 5 minutes before expiry
+let _driveRefreshTimer = null;
+function scheduleDriveRefresh(expiryMs) {
+  if (_driveRefreshTimer) clearTimeout(_driveRefreshTimer);
+  const refreshIn = Math.max(0, expiryMs - Date.now() - 5 * 60 * 1000);
+  _driveRefreshTimer = setTimeout(() => {
+    if (!driveAccessToken) return;
+    if (typeof google === 'undefined' || !google.accounts?.oauth2) return;
+    const hint = localStorage.getItem('drive_user_email') || '';
+    const client = google.accounts.oauth2.initTokenClient({
+      client_id: DRIVE_CLIENT_ID,
+      scope: DRIVE_SCOPE,
+      hint: hint,
+      prompt: '',
+      callback: (response) => {
+        if (response.error) return;
+        driveAccessToken = response.access_token;
+        const newExpiry = Date.now() + (response.expires_in * 1000);
+        localStorage.setItem('drive_token', driveAccessToken);
+        localStorage.setItem('drive_token_expiry', String(newExpiry));
+        updateDriveBar();
+        scheduleDriveRefresh(newExpiry);
+      },
+    });
+    client.requestAccessToken();
+  }, refreshIn);
+}
+
+// When tab becomes visible again, restore token from memory if lost
+// (e.g. browser discarded JS heap while backgrounded)
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  if (driveAccessToken) return;
+  const token = localStorage.getItem('drive_token');
+  if (!token) return;
+  const expiry = parseInt(localStorage.getItem('drive_token_expiry') || '0');
+  if (Date.now() < expiry) {
+    driveAccessToken = token;
+    driveFileId = localStorage.getItem('drive_file_id') || null;
+    updateDriveBar();
+    scheduleDriveRefresh(expiry);
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════
+// TRANSLATE — in-place DOM translation using free Google Translate API
+// ═══════════════════════════════════════════════════════════════
+let _translateLang = '';       // current translation language ('' = English/off)
+let _translateCache = {};      // { 'en→es': { 'Hello': 'Hola', ... } }
+let _translateBusy = false;
+
+function translatePage(lang) {
+  _translateLang = lang;
+  if (!lang) {
+    // Revert to English — just re-render
+    render();
+    return;
+  }
+  // Translate the current page
+  translateDOM();
+}
+
+// Translate a single string via Google Translate free endpoint
+async function translateText(text, lang) {
+  const cacheKey = `en→${lang}`;
+  if (!_translateCache[cacheKey]) _translateCache[cacheKey] = {};
+  if (_translateCache[cacheKey][text]) return _translateCache[cacheKey][text];
+
+  try {
+    const resp = await fetch(
+      `https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=${lang}&dt=t&q=${encodeURIComponent(text)}`
+    );
+    const data = await resp.json();
+    // data[0] is array of [translatedSegment, originalSegment, ...]
+    const translated = data[0].map(seg => seg[0]).join('');
+    _translateCache[cacheKey][text] = translated;
+    return translated;
+  } catch(e) {
+    console.log('Translate error:', e);
+    return text; // fallback to original
+  }
+}
+
+// Batch translate an array of unique strings
+async function translateBatch(texts, lang) {
+  const cacheKey = `en→${lang}`;
+  if (!_translateCache[cacheKey]) _translateCache[cacheKey] = {};
+
+  // Filter to only uncached strings
+  const needed = texts.filter(t => !_translateCache[cacheKey][t] && t.trim().length > 0);
+  if (needed.length === 0) return;
+
+  // Google Translate can handle ~5000 chars per request
+  // Batch using newline separator
+  const batches = [];
+  let current = [];
+  let currentLen = 0;
+  for (const t of needed) {
+    if (currentLen + t.length > 4000 && current.length > 0) {
+      batches.push(current);
+      current = [];
+      currentLen = 0;
+    }
+    current.push(t);
+    currentLen += t.length + 1;
+  }
+  if (current.length > 0) batches.push(current);
+
+  for (const batch of batches) {
+    try {
+      const joined = batch.join('\n');
+      const resp = await fetch(
+        `https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=${lang}&dt=t&q=${encodeURIComponent(joined)}`
+      );
+      const data = await resp.json();
+      // Reassemble translated text and split by newlines
+      const fullTranslated = data[0].map(seg => seg[0]).join('');
+      const parts = fullTranslated.split('\n');
+      batch.forEach((orig, i) => {
+        _translateCache[cacheKey][orig] = (parts[i] || orig).trim();
+      });
+    } catch(e) {
+      console.log('Translate batch error:', e);
+      // Cache originals as fallback
+      batch.forEach(t => { _translateCache[cacheKey][t] = t; });
+    }
+  }
+}
+
+// Collect translatable text nodes from the DOM
+function getTextNodes(root) {
+  const nodes = [];
+  const skip = new Set(['SCRIPT','STYLE','TEXTAREA','SELECT','OPTION','INPUT','SVG','IMG']);
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode: function(node) {
+      if (skip.has(node.parentElement?.tagName)) return NodeFilter.FILTER_REJECT;
+      // Skip the translate dropdown itself
+      if (node.parentElement?.closest('.translate-bar')) return NodeFilter.FILTER_REJECT;
+      // Skip timezone selects
+      if (node.parentElement?.closest('#tz-select, #tz-select-home')) return NodeFilter.FILTER_REJECT;
+      const text = node.textContent.trim();
+      if (!text || text.length < 2) return NodeFilter.FILTER_REJECT;
+      // Skip if purely numeric, time, or emoji
+      if (/^[\d\/:.%\s·—–\-✓✗☁️⭐📅🖨️📖⚠️💾☕♥️🌐🎨]+$/.test(text)) return NodeFilter.FILTER_REJECT;
+      return NodeFilter.FILTER_ACCEPT;
+    }
+  });
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  return nodes;
+}
+
+// Main translate function — collects text, batches, applies
+async function translateDOM() {
+  const lang = _translateLang;
+  if (!lang || _translateBusy) return;
+  _translateBusy = true;
+
+  try {
+    const cacheKey = `en→${lang}`;
+    if (!_translateCache[cacheKey]) _translateCache[cacheKey] = {};
+    const cache = _translateCache[cacheKey];
+
+    // Collect text nodes from the main view, summary bar, and header
+    const nodes = [
+      ...getTextNodes(document.getElementById('view') || document.body),
+      ...getTextNodes(document.getElementById('summary-bar') || document.createElement('div')),
+    ];
+
+    // Get unique texts
+    const unique = [...new Set(nodes.map(n => n.textContent.trim()).filter(t => t.length >= 2))];
+
+    // Batch translate uncached strings
+    await translateBatch(unique, lang);
+
+    // Apply translations — check language hasn't changed during async work
+    if (_translateLang !== lang) { _translateBusy = false; return; }
+
+    nodes.forEach(node => {
+      const orig = node.textContent.trim();
+      if (cache[orig]) {
+        node.textContent = node.textContent.replace(orig, cache[orig]);
+      }
+    });
+  } catch(e) {
+    console.log('translateDOM error:', e);
+  }
+  _translateBusy = false;
+}
+
+// ═══════════════════════════════════════════════════════════════
+// INIT
+// ═══════════════════════════════════════════════════════════════
+(function init() {
+  const hasSavedState = loadState();
+  // Pre-select the right timezone in the dropdown (IANA string match)
+  const sel = document.getElementById('tz-select');
+  if (sel) {
+    for (let i = 0; i < sel.options.length; i++) {
+      if (sel.options[i].value === userTZ) {
+        sel.selectedIndex = i;
+        break;
+      }
+    }
+  }
+  if (!HAS_STORAGE) {
+    setTimeout(() => {
+      const w = document.getElementById('storage-warning');
+      if (w) w.style.display = 'block';
+    }, 500);
+  }
+  // Show Safari warning if applicable (and not previously dismissed)
+  const isSafari = /^((?!chrome|android).)*safari/i.test(navigator.userAgent) &&
+    navigator.vendor && navigator.vendor.includes('Apple');
+  if (isSafari && HAS_STORAGE && !localStorage.getItem('safari_warning_dismissed')) {
+    setTimeout(() => {
+      const w = document.getElementById('safari-warning');
+      if (w) w.style.display = 'flex';
+    }, 500);
+  }
+  // Check for saved Drive token
+  checkSavedDriveToken();
+  // Show Drive reminder popup if not connected (each session)
+  setTimeout(() => {
+    if (!driveAccessToken) {
+      const el = document.getElementById('drive-reminder-overlay');
+      if (el) el.style.display = 'flex';
+    }
+  }, 2000);
+  // Always show app (Home tab is now the first tab)
+  document.getElementById('tz-screen').style.display = 'none';
+  document.getElementById('app').style.display = 'block';
+  // New users land on Home tab; returning users go straight to My Schedule
+  activeTab = hasSavedState ? 'schedule' : 'home';
+  render();
+  // Must await loadHopMaster so ALL_HOPS is populated before loadEvents
+  // tries to match event names against it
+  loadHopMaster().then(() => {
+    loadTaskOverrides();
+    loadEvents(vYear, vMonth + 1); loadThemes(vYear, vMonth + 1);
+    const _nm = vMonth === 11 ? 0 : vMonth + 1;
+    const _ny = vMonth === 11 ? vYear + 1 : vYear;
+    loadEvents(_ny, _nm + 1); loadThemes(_ny, _nm + 1);
+  });
+})();
+</script>
+</body>
+</html>
