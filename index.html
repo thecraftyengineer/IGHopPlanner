@@ -2544,7 +2544,67 @@ function getOneTimeDate(name, rule) {
     const ev = events.find(e => e.name === name);
     if (ev) return `${SHM[checkMonth - 1]} ${ev.day}`;
   }
+  // Fallback: full EVENTS list (covers dates beyond the 2 cached months, e.g. next summer)
+  const monthStart = new Date(vYear, vMonth, 1, 0, 0, 0);
+  let best = null;
+  ALL_EVENTS_LIST.forEach(e => {
+    if (e.name.toLowerCase() !== name.toLowerCase()) return;
+    let d = null;
+    if (e.annual) {
+      for (let yr = vYear; yr <= vYear + 1 && !d; yr++) {
+        const c = new Date(yr, e.month - 1, e.day, 12, 0, 0);
+        if (c >= monthStart) d = c;
+      }
+    } else {
+      const c = new Date(e.year, e.month - 1, e.day, 12, 0, 0);
+      if (c >= monthStart) d = c;
+    }
+    if (d && (!best || d < best)) best = d;
+  });
+  if (best) return `${SHM[best.getMonth()]} ${best.getDate()}${best.getFullYear() !== vYear ? ', ' + best.getFullYear() : ''}`;
+  if (!ALL_EVENTS_LOADED) loadAllEventsList();
   return '';
+}
+
+// Full EVENTS list (all dates) — used by the Hop Frequency card for far-out one-time hops
+let ALL_EVENTS_LIST = [];
+let ALL_EVENTS_LOADED = false;
+let ALL_EVENTS_LOADING = false;
+async function loadAllEventsList() {
+  if (ALL_EVENTS_LOADED || ALL_EVENTS_LOADING) return;
+  ALL_EVENTS_LOADING = true;
+  try {
+    const url = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/gviz/tq?tqx=out:json&headers=1&sheet=EVENTS`;
+    const resp = await fetch(url);
+    if (!resp.ok) return;
+    const rows = parseSheetJSON(await resp.text());
+    if (rows.length < 2) return;
+    const header = rows[0].map(h => h.toUpperCase().trim());
+    const dateCol   = header.findIndex(h => h.includes('DATE'));
+    const nameCol   = header.findIndex(h => h.includes('HOP') || h.includes('NAME'));
+    const repeatCol = header.findIndex(h => h.includes('REPEAT'));
+    const activeCol = header.findIndex(h => h.includes('ACTIVE'));
+    if (dateCol === -1 || nameCol === -1) return;
+    const list = [];
+    for (let i = 1; i < rows.length; i++) {
+      const row = rows[i];
+      const name = (row[nameCol] || '').trim();
+      if (!name) continue;
+      if (activeCol >= 0 && (row[activeCol] || '').trim().toUpperCase() === 'NO') continue;
+      const repeat = repeatCol >= 0 ? (row[repeatCol] || '').trim().toLowerCase() : '';
+      if (repeat === 'skip') continue;
+      const d = parseFlexDate((row[dateCol] || '').trim());
+      if (!d) continue;
+      list.push({ name, year: d.getFullYear(), month: d.getMonth() + 1, day: d.getDate(), annual: repeat === 'annual' });
+    }
+    ALL_EVENTS_LIST = list;
+    ALL_EVENTS_LOADED = true;
+    render();
+  } catch(e) {
+    console.log('ALL_EVENTS load error:', e.message);
+  } finally {
+    ALL_EVENTS_LOADING = false;
+  }
 }
 
 function renderFrequencyCard() {
